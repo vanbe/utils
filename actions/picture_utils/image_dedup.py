@@ -31,6 +31,11 @@ du rapport sont relatifs à la base commune (défaut = ancêtre commun), p. ex. 
     reproposé : seuls reviennent en `pending` les groupes contenant une image nouvelle.
     Les images sont identifiées par leur **contenu** (SHA-256), pas par leur chemin : une
     image gardée puis déplacée (classée) reste reconnue comme déjà jugée.
+  - `--auto-move-exact <dossier>` : dans les groupes en attente, les fichiers au contenu
+    **strictement identique** (SHA-256 recalculé juste avant) ne demandent aucun jugement :
+    on en garde un — celui de la 1ʳᵉ racine listée, puis le chemin le plus court — et les
+    autres sont **déplacés** (jamais supprimés) dans le dossier. Un groupe réduit à une
+    image est clos (`decision: auto_exact`) ; sinon il reste à revoir, allégé.
 
 CLI (appelée par un DAG via DockerOperator) :
     python image_dedup.py <racine> [<racine2> …] [--base dir] [-o sortie.json] [--workers N]
@@ -43,6 +48,7 @@ import hashlib
 import io
 import json
 import os
+import shutil
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
@@ -316,7 +322,79 @@ def build_report(root, method='exact', hash_method='dhash', threshold=5, workers
     return report
 
 
-DECIDED = ('reviewed', 'kept_all', 'skipped')
+DECIDED = ('reviewed', 'kept_all', 'skipped', 'auto_exact')
+
+
+def move_to_dir(src, dest_dir):
+    """Déplace `src` dans `dest_dir` sans jamais écraser (suffixe -2, -3…). Renvoie la cible."""
+    os.makedirs(dest_dir, exist_ok=True)
+    stem, ext = os.path.splitext(os.path.basename(src))
+    dst, i = os.path.join(dest_dir, stem + ext), 2
+    while os.path.exists(dst):
+        dst, i = os.path.join(dest_dir, f"{stem}-{i}{ext}"), i + 1
+    shutil.move(src, dst)
+    return dst
+
+
+def auto_move_exact(report, dest_dir, dry_run=False):
+    """Groupes `pending` : déplace les copies byte-identiques (voir --auto-move-exact).
+    Modifie `report` en place ; renvoie (fichiers déplacés, groupes clos)."""
+    base = report['root']
+    rel_roots = [_rel(r, base) for r in report.get('roots') or [base]]
+
+    def rank(rel):
+        for i, rr in enumerate(rel_roots):
+            if rr == '.' or rel == rr or rel.startswith(rr + '/'):
+                return i
+        return len(rel_roots)
+
+    moved, closed = 0, 0
+    for g in report['groups']:
+        if g.get('decision') != 'pending':
+            continue
+        shas = g.get('sha256', {})
+        by_sha = {}
+        for rel in g['paths']:
+            if shas.get(rel):
+                by_sha.setdefault(shas[rel], []).append(rel)
+        auto = []
+        for sha, rels in by_sha.items():
+            if len(rels) < 2:
+                continue
+            rels.sort(key=lambda r: (rank(r), len(r), r))
+            keep_abs = os.path.join(base, rels[0])
+            try:
+                if file_sha256(keep_abs) != sha:      # cache périmé → on ne touche à rien
+                    continue
+                keep_size = os.path.getsize(keep_abs)
+            except OSError:
+                continue
+            for rel in rels[1:]:
+                src = os.path.join(base, rel)
+                try:
+                    if os.path.getsize(src) != keep_size or file_sha256(src) != sha:
+                        continue
+                    if not dry_run:
+                        move_to_dir(src, dest_dir)
+                except OSError as e:
+                    print(f"[auto-exact] échec {rel} : {e}")
+                    continue
+                auto.append(rel)
+        if not auto:
+            continue
+        moved += len(auto)
+        g['auto_moved_exact'] = sorted(auto)
+        g['paths'] = [r for r in g['paths'] if r not in auto]
+        if len(g['paths']) < 2:
+            g['decision'] = 'auto_exact'
+            g['kept'] = list(g['paths'])
+            closed += 1
+    pending = [g for g in report['groups'] if g.get('decision') == 'pending']
+    report.update(pending_count=len(pending),
+                  redundant_files=sum(len(g['paths']) - 1 for g in pending))
+    print(f"[auto-exact] {moved} copie(s) identique(s) déplacée(s){' (simulation)' if dry_run else ''}"
+          f", {closed} groupe(s) clos, {len(pending)} en attente")
+    return moved, closed
 
 
 def _rebase_paths(group, prefix):
@@ -447,6 +525,11 @@ def main():
     ap.add_argument('--workers', type=int, default=8, help='Threads (I/O, défaut 8)')
     ap.add_argument('--cache',
                     help="Perceptuel : fichier JSON d'empreintes mémorisées (incrémental)")
+    ap.add_argument('--auto-move-exact', metavar='DOSSIER',
+                    help='Perceptuel : déplacer dans DOSSIER les copies byte-identiques des '
+                         'groupes en attente (une copie gardée)')
+    ap.add_argument('--dry-run', action='store_true',
+                    help='Avec --auto-move-exact : ne rien déplacer, seulement compter')
     ap.add_argument('--merge', action='store_true',
                     help='Perceptuel : conserver les décisions de revue du JSON de sortie existant')
     args = ap.parse_args()
@@ -455,8 +538,8 @@ def main():
         if not os.path.isdir(r):
             sys.exit(f"Dossier introuvable : {r}")
     roots, base = _roots_and_base(args.roots, args.base)
-    if (args.cache or args.merge) and args.method != 'perceptual':
-        sys.exit("--cache / --merge ne s'appliquent qu'à --method perceptual")
+    if (args.cache or args.merge or args.auto_move_exact) and args.method != 'perceptual':
+        sys.exit("--cache / --merge / --auto-move-exact ne s'appliquent qu'à --method perceptual")
 
     cache = None
     if args.cache:
@@ -482,6 +565,11 @@ def main():
             report = merge_decisions(report, _load_json(out), cache=cache)
         except ValueError as e:
             sys.exit(f"Erreur : {e}")
+    if args.auto_move_exact:
+        auto_move_exact(report, args.auto_move_exact, dry_run=args.dry_run)
+    if args.dry_run:
+        print("--dry-run : rapport non écrit")
+        return
     write_json_atomic(out, report)
     print(f"[{report['method']}] {report['group_count']} groupe(s), "
           f"{report['redundant_files']} fichier(s) redondant(s) → {out}")

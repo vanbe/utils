@@ -23,7 +23,6 @@ import argparse
 import io
 import json
 import os
-import shutil
 import threading
 import urllib.parse
 
@@ -32,7 +31,7 @@ from concurrent.futures import ThreadPoolExecutor
 import imagehash
 from flask import Flask, request, send_file, redirect, abort, jsonify
 
-from image_dedup import file_sha256
+from image_dedup import file_sha256, move_to_dir
 from PIL import Image, ImageOps
 
 app = Flask(__name__)
@@ -330,15 +329,8 @@ def process():
             done = []
             for rel in discard:
                 src = _abspath(rel)
-                name = os.path.basename(rel)
-                base, ext = os.path.splitext(name)
-                dst = os.path.join(CFG['doublons'], name)
-                i = 2
-                while os.path.exists(dst):
-                    dst = os.path.join(CFG['doublons'], f"{base}-{i}{ext}")
-                    i += 1
                 try:
-                    shutil.move(src, dst)
+                    move_to_dir(src, CFG['doublons'])
                     done.append(rel)
                     moved += 1
                 except Exception as e:
