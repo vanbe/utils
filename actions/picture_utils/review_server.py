@@ -75,6 +75,7 @@ PAGE = """<!doctype html><html><head><meta charset="utf-8">
   .sizectl{{display:flex;gap:4px;align-items:center;color:#888}}
   .sizectl button{{padding:4px 10px;font-size:12px;background:#333;color:#ccc}}
   .sizectl button.on{{background:#2d6;color:#003}}
+  .freed{{color:#888}} .freed b{{color:#2d6;font-size:14px}}
   .pager{{display:flex;gap:8px;align-items:center;color:#888}}
   .pg{{background:#333;color:#ccc;text-decoration:none;padding:6px 12px;
     border-radius:6px;font-weight:700}}
@@ -111,23 +112,28 @@ PAGE = """<!doctype html><html><head><meta charset="utf-8">
     <span>page {page1}/{pages} <span class="muted">({n} ici)</span></span>
     <a class="pg {nextdis}" href="/?page={next}">Suiv. ›</a>
   </span>
-  <span class="muted">· % = similarité (dhash) vs l'image réf. · clic = <span style="color:#2d6">garder</span> · par groupe : <span style="color:#2d6">✓ tout</span> / <span style="color:#c33">⊘ ignorer</span> · autres → Doublons/</span>
   <span class="sizectl">Vignettes
     <button type="button" data-th="110" onclick="setTh(110,this)">S</button>
     <button type="button" data-th="150" onclick="setTh(150,this)">M</button>
     <button type="button" data-th="210" onclick="setTh(210,this)">L</button>
   </span>
+  <span class="freed" title="Taille cumulée des images qui iront dans Doublons/ avec la sélection actuelle">Libéré : <b id="freed">0 Mo</b></span>
   <span style="flex:1"></span>
   <button onclick="submitBatch()">Traiter ce lot ({n}) →</button>
 </header>
 <div id="grid">{cards}</div>
 <script>
 const PAGE={page};
+function updFreed(){{ let b=0;
+  document.querySelectorAll('.group:not(.ignored) .im:not(.keep)').forEach(i=>b+=+i.dataset.size||0);
+  const mo=b/1048576; document.getElementById('freed').textContent=
+    (mo>=1024?(mo/1024).toFixed(2)+' Go':mo.toFixed(mo<100?1:0)+' Mo'); }}
 function toggle(el){{ if(el.closest('.group').classList.contains('ignored')) return;
-  el.classList.toggle('keep'); }}
+  el.classList.toggle('keep'); updFreed(); }}
 function keepAll(btn){{ const g=btn.closest('.group'); g.classList.remove('ignored');
-  g.querySelectorAll('.im').forEach(i=>i.classList.add('keep')); }}
-function toggleIgnore(btn){{ btn.closest('.group').classList.toggle('ignored'); }}
+  g.querySelectorAll('.im').forEach(i=>i.classList.add('keep')); updFreed(); }}
+function toggleIgnore(btn){{ btn.closest('.group').classList.toggle('ignored'); updFreed(); }}
+updFreed();
 function setTh(px,btn){{ document.documentElement.style.setProperty('--th',px+'px');
   localStorage.setItem('th',px);
   document.querySelectorAll('.sizectl button').forEach(b=>b.classList.toggle('on',b===btn)); }}
@@ -172,7 +178,7 @@ def _card(group):
         cls = 'im keep' if rel == keep_default else 'im'
         ref = ' data-ref="1"' if rel == keep_default else ''
         ims.append(
-            f'<div class="{cls}" data-path="{rel}"{ref} onclick="toggle(this)">'
+            f'<div class="{cls}" data-path="{rel}" data-size="{sizes.get(rel, 0)}"{ref} onclick="toggle(this)">'
             f'<img loading="lazy" src="/thumb?p={q}"><div class="x">✕</div>'
             f'<div class="sim"></div><div class="sz">{kb} Ko</div></div>')
     tools = ('<div class="gtools">'
