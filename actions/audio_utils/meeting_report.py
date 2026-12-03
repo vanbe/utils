@@ -24,8 +24,9 @@ Sorties dans <done-dir> (défaut : <dossier de l'audio>/Traité), base
   <base>.srt / <base>_brut.md   transcription brute (vérification)
   <base>.md                front-matter OKF + compte rendu + transcript rédigé
 
-Dernière ligne de stdout = JSON résultat ({"status": "ok", "final_md": …} ou
-{"status": "error", "message": …}) ; la progression va sur stderr.
+Dernière ligne de stdout = JSON résultat ({"status": "ok", "final_md": …},
+{"status": "no_speech", "base": …} — original classé « Aucune parole », sans compte
+rendu — ou {"status": "error", "message": …}) ; la progression va sur stderr.
 
 Env : INFERENCE_BASE_URL / INFERENCE_API_KEY (LiteLLM), OVH_AI_API_KEY (diarisation),
       MEETING_SELF_NAME (nom de « Moi »), MEETING_SUMMARY_MODEL / MEETING_REWRITE_MODEL /
@@ -93,7 +94,18 @@ def transcribe_stream(pcm, regions: list, diarize: bool, language: str | None,
             continue
         path = os.path.join(tmp, f'{tag}_{i:03d}.flac')
         ma.write_flac(path, cpcm)
-        resp, cost = ic.transcribe(path, language=language, diarize=diarize)
+        try:
+            resp, cost = ic.transcribe(path, language=language, diarize=diarize)
+        except ic.InferenceError as e:
+            os.remove(path)
+            if not diarize:
+                raise
+            # La diarisation OVH renvoie un HTTP 500 quand Whisper ne trouve AUCUN mot
+            # (incident 2026-11-25 : 3 h 41 sans parole réelle → échec toutes les 30 min).
+            # Repli : tout le flux SANS diarisation (un seul locuteur « Speaker 1 »).
+            log(f'{tag} tranche {i}/{len(chunks)} : diarisation en échec ({e}) '
+                f'→ repli sans diarisation')
+            return transcribe_stream(pcm, regions, False, language, tmp, tag, stats)
         os.remove(path)
         stats['asr_cost'] += cost
         stats['speech_s'] += cpcm.size / ma.SR
@@ -204,6 +216,30 @@ def _fmt_duration(s: float) -> str:
     s = int(round(s))
     h, m = divmod(s // 60, 60)
     return f'{h} h {m:02d}' if h else f'{m} min'
+
+
+NO_SPEECH_LABEL = 'Aucune parole'
+
+
+def _file_no_speech(path: str, done_dir: str, dt, title: str, ext: str,
+                    duration: float, stats: dict) -> dict:
+    """Aucune parole transcrite (poche, oubli d'arrêt…) : l'original est CLASSÉ dans
+    <done_dir> sous « AAAA-MM-JJ[ - HHhMM] - Aucune parole - <titre> », sans compte rendu
+    ni mail. Avant, l'échec laissait le fichier dans Audio/ → retraité (et alerté) à
+    chaque passage."""
+    has_time = (dt.hour, dt.minute) != (0, 0)
+    parts = [f'{dt:%Y-%m-%d}'] + ([f'{dt:%Hh%M}'] if has_time else []) + [NO_SPEECH_LABEL, title]
+    os.makedirs(done_dir, exist_ok=True)
+    base = _unique_base(done_dir, ma.safe_filename(' - '.join(parts), 150), ext)
+    side = os.path.splitext(path)[0] + '.channels.json'
+    if os.path.exists(side):
+        shutil.move(side, os.path.join(done_dir, f'{base}_original.channels.json'))
+    shutil.move(path, os.path.join(done_dir, f'{base}_original{ext}'))
+    log(f'aucune parole transcrite → classé sans compte rendu : {base}_original{ext} '
+        f'(coût ASR {stats["asr_cost"]:.3f} €)')
+    return {'status': 'no_speech', 'base': base, 'done_dir': done_dir,
+            'duration_sec': int(round(duration)), 'cost_eur': round(stats['asr_cost'], 4),
+            'message': f'aucune parole transcrite sur {_fmt_duration(duration)}'}
 
 
 def run(path: str, done_dir: str | None = None, self_name: str | None = None,
@@ -339,7 +375,8 @@ def run(path: str, done_dir: str | None = None, self_name: str | None = None,
                          'text': r['text']})
         segs = kept
         if not segs:
-            raise RuntimeError('aucune parole transcrite')
+            return _file_no_speech(path, done_dir, dt, title_hint or stem, ext, duration,
+                                   stats)
         labels = sorted({r['label'] for r in segs}, key=lambda l: (l != 'Moi', l))
         log(f'{len(segs)} segments, locuteurs : {", ".join(labels)}, '
             f'langues : {", ".join(sorted(stats["languages"]))}')
@@ -548,7 +585,7 @@ def main() -> int:
     except Exception as e:                                   # noqa: BLE001 — JSON pour l'appelant
         res = {'status': 'error', 'message': f'{type(e).__name__}: {e}'}
     print(json.dumps(res, ensure_ascii=False))
-    return 0 if res['status'] == 'ok' else 1
+    return 0 if res['status'] in ('ok', 'no_speech') else 1
 
 
 if __name__ == '__main__':
