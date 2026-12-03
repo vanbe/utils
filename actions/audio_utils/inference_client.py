@@ -8,7 +8,7 @@ Pourquoi stdlib : tourne tel quel dans l'image `utils:latest` (Airflow) et sur u
 laptop sans GPU, sans `openai`/`requests` à installer.
 
 Configuration (env, ou `.env` projet) :
-  INFERENCE_BASE_URL   ex. http://192.168.1.15:4000/v1   (LiteLLM perso)
+  INFERENCE_BASE_URL   ex. http://localhost:4000/v1   (LiteLLM perso)
   INFERENCE_API_KEY    clé virtuelle LiteLLM
   OVH_AI_BASE_URL      défaut https://oai.endpoints.kepler.ai.cloud.ovh.net/v1
   OVH_AI_API_KEY       token OVH — UNIQUEMENT pour la diarisation : l'endpoint

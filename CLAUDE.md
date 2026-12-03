@@ -462,7 +462,7 @@ attribuée à « Moi » sans correspondance texte sur « Système » (donc
 → compte rendu + transcript rédigé (LLM) → `<dossier>/Traité/`. Né du passage à un
 laptop sans GPU ; tourne aussi en batch dans **Airflow office** (DAG
 `vanbe_audio_transcribe`, image `utils:latest`, repo bind-monté → **la branche
-checkoutée dans `/root/code/utils` sur dockerlocal EST la prod du DAG**).
+checkoutée sur l'hôte Docker EST la prod du DAG**).
 Câblé : `_REGISTRY['meeting-report']` (`json_result: True` — nom de sortie dynamique,
 le script renvoie son JSON), SKILL.md, TUI (`act_meeting_report`, menu audio).
 
@@ -481,7 +481,7 @@ le script renvoie son JSON), SKILL.md, TUI (`act_meeting_report`, menu audio).
   hallucine sur les fenêtres silencieuses (« Sous-titrage ST' 501 », vérifié).
 - ⚠ **Qwen sur OVH raisonne TOUJOURS** : `chat_template_kwargs` → 400, `reasoning_effort:
   low` ignoré (sortie tronquée, tout le budget part en raisonnement). Seul
-  `reasoning_effort: none` le coupe (astuce Idonis, `moniteur/mandates.py`).
+  `reasoning_effort: none` le coupe.
 - **Config unique** : langue auto **par tranche** de 600 s de parole (réunions
   multilingues) ; **PAS de réhaussement par défaut** — banc A/B 2026-10-07 (5 min,
   whisper-large-v3 OVH) : micro casque −5 % de mots (phrase entière perdue, mot inventé),

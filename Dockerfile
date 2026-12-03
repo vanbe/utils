@@ -7,7 +7,7 @@
 #
 # The project CODE is NOT copied in — bind-mount the repo at runtime so it can
 # evolve without rebuilding:
-#   docker run --rm -v /root/code/utils:/opt/utils:ro -v <data>:/data \
+#   docker run --rm -v <utils>:/opt/utils:ro -v <data>:/data \
 #       utils:latest python /opt/utils/utils_run.py <args>
 FROM python:3.12-slim
 
