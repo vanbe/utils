@@ -50,7 +50,6 @@ CLI (appelée par un DAG via DockerOperator) :
 """
 import argparse
 import hashlib
-import io
 import json
 import os
 import shutil
@@ -223,13 +222,14 @@ def find_perceptual_duplicates(root, hash_method='dhash', threshold=5,
         return len(rel_roots)
 
     def _h(p):
-        # une seule lecture : SHA-256 du contenu (identité stable si l'image est déplacée)
-        # + empreinte perceptuelle
+        # SHA-256 du contenu (identité stable si l'image est déplacée), lu PAR MORCEAUX, puis
+        # empreinte perceptuelle depuis le disque : la mémoire ne dépend pas de la taille du
+        # fichier (des JPEG de plusieurs centaines de Mo — image + données parasites en
+        # queue — faisaient exploser un f.read() complet).
         try:
-            with open(p, 'rb') as f:
-                raw = f.read()
-            with Image.open(io.BytesIO(raw)) as im:
-                return hashfn(im), hashlib.sha256(raw).hexdigest()
+            sha = file_sha256(p)
+            with Image.open(p) as im:
+                return hashfn(im), sha
         except Exception:
             return None
 
