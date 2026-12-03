@@ -37,6 +37,8 @@ du rapport sont relatifs à la base commune (défaut = ancêtre commun), p. ex. 
     du calcul** (jamais supprimées) dans le dossier ; chaque déplacement est journalisé
     immédiatement dans `<sortie>.auto_moved.jsonl`. Les copies identiques n'apparaissent
     donc plus dans les groupes à revoir. Avec `--dry-run` : simple comptage.
+  - `--videos` (avec `--auto-move-exact`) : même traitement pour les vidéos, limité aux
+    copies byte-identiques (seules les vidéos à taille partagée sont lues).
   - le cache est sauvegardé régulièrement pendant le calcul : un run interrompu reprend
     là où il en était.
 
@@ -62,7 +64,13 @@ from datetime import datetime
 IMAGE_EXTENSIONS = {
     '.jpg', '.jpeg', '.png', '.gif', '.bmp', '.tif', '.tiff', '.webp',
     '.heic', '.heif',
-    '.rw2', '.dng', '.cr2', '.cr3', '.nef', '.arw', '.orf', '.raf', '.raw',
+    '.rw2', '.dng', '.cr2', '.cr3', '.nef', '.arw', '.orf', '.raf', '.raw', '.pef', '.srw',
+}
+
+# Vidéos : pas d'empreinte visuelle → seulement les copies byte-identiques (--videos).
+VIDEO_EXTENSIONS = {
+    '.mp4', '.mov', '.m4v', '.mkv', '.avi', '.3gp', '.mts', '.m2ts', '.wmv', '.mpg',
+    '.mpeg', '.webm',
 }
 
 
@@ -382,6 +390,82 @@ def build_report(root, method='exact', hash_method='dhash', threshold=5, workers
 DECIDED = ('reviewed', 'kept_all', 'skipped', 'auto_exact')
 
 
+def move_exact_copies(root, dest_dir, extensions=VIDEO_EXTENSIONS, base=None, cache=None,
+                      workers=4, on_move=None, checkpoint=None, checkpoint_every=120.0):
+    """Copies byte-identiques (p. ex. vidéos), AU FIL DE L'EAU : seuls les fichiers dont la
+    TAILLE est partagée sont hashés (SHA-256 ; `cache` {rel → size, mtime, sha256} réutilisé
+    si taille + mtime inchangés). Par contenu, on garde la copie préférée (1ʳᵉ racine, puis
+    chemin le plus court) et on déplace immédiatement les autres dans `dest_dir`, après
+    re-vérification du SHA-256 des deux fichiers. Renvoie le nombre de fichiers déplacés."""
+    roots, base = _roots_and_base(root, base)
+    rel_roots = [_rel(r, base) for r in roots]
+
+    def rank(rel):
+        for i, rr in enumerate(rel_roots):
+            if rr == '.' or rel == rr or rel.startswith(rr + '/'):
+                return i
+        return len(rel_roots)
+
+    by_size = {}
+    for p in _iter_images(roots, extensions):
+        try:
+            st = os.stat(p)
+        except OSError:
+            continue
+        by_size.setdefault(st.st_size, []).append((p, _rel(p, base), int(st.st_mtime)))
+    cands = sorted((e + (size,) for size, es in by_size.items() if len(es) > 1 for e in es),
+                   key=lambda e: (rank(e[1]), len(e[1]), e[1]))
+    total = sum(len(es) for es in by_size.values())
+    print(f"[exact] {total} fichiers, {len(cands)} à taille partagée à vérifier", flush=True)
+
+    def _sha(e):
+        p, rel, mtime, size = e
+        c = (cache or {}).get(rel)
+        if c and c.get('size') == size and c.get('mtime') == mtime and c.get('sha256'):
+            return e, c['sha256'], False
+        try:
+            return e, file_sha256(p), True
+        except OSError:
+            return e, None, True
+
+    keeper, moved, seen = {}, 0, set()
+    last_cp = time.monotonic()
+    with ThreadPoolExecutor(max_workers=max(1, workers)) as ex:
+        for (p, rel, mtime, size), sha, fresh in ex.map(_sha, cands):
+            if sha is None:
+                continue
+            k = keeper.get(sha)
+            if k:
+                try:
+                    if not k[2]:
+                        k[2] = file_sha256(k[0]) == sha
+                    if k[2] and (fresh or file_sha256(p) == sha):
+                        dst = move_to_dir(p, dest_dir)
+                        moved += 1
+                        if cache is not None:
+                            cache.pop(rel, None)
+                        print(f"[exact] {rel} → {os.path.basename(dst)} (identique à {k[1]})",
+                              flush=True)
+                        if on_move:
+                            on_move(rel, k[1], dst)
+                        continue
+                except OSError as e:
+                    print(f"[exact] échec {rel} : {e}", flush=True)
+            else:
+                keeper[sha] = [p, rel, fresh]
+            seen.add(rel)
+            if cache is not None:
+                cache[rel] = {'size': size, 'mtime': mtime, 'sha256': sha}
+                if checkpoint and time.monotonic() - last_cp >= checkpoint_every:
+                    checkpoint()
+                    last_cp = time.monotonic()
+    if cache is not None:
+        for rel in [r for r in cache if r not in seen]:
+            del cache[rel]
+    print(f"[exact] {moved} copie(s) identique(s) déplacée(s)", flush=True)
+    return moved
+
+
 def move_to_dir(src, dest_dir):
     """Déplace `src` dans `dest_dir` sans jamais écraser (suffixe -2, -3…). Renvoie la cible."""
     os.makedirs(dest_dir, exist_ok=True)
@@ -585,6 +669,9 @@ def main():
     ap.add_argument('--auto-move-exact', metavar='DOSSIER',
                     help='Perceptuel : déplacer dans DOSSIER les copies byte-identiques des '
                          'groupes en attente (une copie gardée)')
+    ap.add_argument('--videos', action='store_true',
+                    help='Avec --auto-move-exact : traiter aussi les vidéos (copies '
+                         'byte-identiques uniquement, pas d\'empreinte visuelle)')
     ap.add_argument('--dry-run', action='store_true',
                     help='Avec --auto-move-exact : ne rien déplacer, seulement compter')
     ap.add_argument('--merge', action='store_true',
@@ -595,6 +682,8 @@ def main():
         if not os.path.isdir(r):
             sys.exit(f"Dossier introuvable : {r}")
     roots, base = _roots_and_base(args.roots, args.base)
+    if args.videos and not args.auto_move_exact:
+        sys.exit("--videos s'utilise avec --auto-move-exact")
     if (args.cache or args.merge or args.auto_move_exact) and args.method != 'perceptual':
         sys.exit("--cache / --merge / --auto-move-exact ne s'appliquent qu'à --method perceptual")
 
@@ -604,15 +693,19 @@ def main():
         same_algo = prev_cache.get('method') == args.phash
         same_base = prev_cache.get('root') == base
         cache = dict(prev_cache.get('files', {})) if same_algo and same_base else {}
+        vcache = dict(prev_cache.get('videos', {})) if same_base else {}
     elif args.merge:
         cache = {}   # sert aussi à identifier les images (SHA-256) pour la fusion
     out = args.output or os.path.join(base, 'duplicates.json')
     opts = {}
+    if not args.cache:
+        vcache = None
+
+    def _save_cache(*_):
+        write_json_atomic(args.cache, {'method': args.phash, 'root': base, 'files': cache,
+                                       'videos': vcache or {}}, indent=None)
     if args.cache:
-        def _checkpoint(c):
-            write_json_atomic(args.cache, {'method': args.phash, 'root': base, 'files': c},
-                              indent=None)
-        opts['checkpoint'] = _checkpoint
+        opts['checkpoint'] = _save_cache
     if args.auto_move_exact and not args.dry_run:
         journal = os.path.splitext(out)[0] + '.auto_moved.jsonl'
 
@@ -630,8 +723,7 @@ def main():
     except (RuntimeError, ValueError) as e:
         sys.exit(f"Erreur : {e}")
     if args.cache:
-        write_json_atomic(args.cache, {'method': args.phash, 'root': base,
-                                       'files': cache}, indent=None)
+        _save_cache()
     if args.merge:
         # relu JUSTE avant d'écrire : capte les décisions prises pendant le calcul
         try:
@@ -645,6 +737,12 @@ def main():
         print("--dry-run : rapport non écrit")
         return
     write_json_atomic(out, report)
+    if args.videos and args.auto_move_exact:
+        move_exact_copies(roots, args.auto_move_exact, base=base, cache=vcache,
+                          on_move=opts['on_move'],
+                          checkpoint=_save_cache if args.cache else None)
+        if args.cache:
+            _save_cache()
     print(f"[{report['method']}] {report['group_count']} groupe(s), "
           f"{report['redundant_files']} fichier(s) redondant(s) → {out}")
 
