@@ -1,0 +1,19 @@
+# UI web de revue des near-duplicates photos, en service permanent sur dockerlocal.
+#   docker compose -f compose.review.yml up -d
+# Accès : http://192.168.1.15:8081 (alias NPM éventuel → même port)
+# Ponctuel (sans service) : bash review.sh
+name: photo-review
+services:
+  review:
+    image: utils:latest
+    command: python /opt/utils/actions/picture_utils/review_server.py
+    ports:
+      - "8081:8081"
+    volumes:
+      - /root/code/utils:/opt/utils:ro
+      - type: bind
+        source: /mnt/nas-homes
+        target: /nas
+        bind:
+          propagation: rslave   # NAS CIFS en automount : suivre les (re)montages
+    restart: unless-stopped
