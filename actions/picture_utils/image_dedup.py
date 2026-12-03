@@ -31,11 +31,14 @@ du rapport sont relatifs à la base commune (défaut = ancêtre commun), p. ex. 
     reproposé : seuls reviennent en `pending` les groupes contenant une image nouvelle.
     Les images sont identifiées par leur **contenu** (SHA-256), pas par leur chemin : une
     image gardée puis déplacée (classée) reste reconnue comme déjà jugée.
-  - `--auto-move-exact <dossier>` : dans les groupes en attente, les fichiers au contenu
-    **strictement identique** (SHA-256 recalculé juste avant) ne demandent aucun jugement :
-    on en garde un — celui de la 1ʳᵉ racine listée, puis le chemin le plus court — et les
-    autres sont **déplacés** (jamais supprimés) dans le dossier. Un groupe réduit à une
-    image est clos (`decision: auto_exact`) ; sinon il reste à revoir, allégé.
+  - `--auto-move-exact <dossier>` : les fichiers au contenu **strictement identique**
+    (SHA-256, revérifié sur disque) ne demandent aucun jugement : on garde la copie de la
+    1ʳᵉ racine listée (puis chemin le plus court) et les autres sont **déplacées au fil
+    du calcul** (jamais supprimées) dans le dossier ; chaque déplacement est journalisé
+    immédiatement dans `<sortie>.auto_moved.jsonl`. Les copies identiques n'apparaissent
+    donc plus dans les groupes à revoir. Avec `--dry-run` : simple comptage.
+  - le cache est sauvegardé régulièrement pendant le calcul : un run interrompu reprend
+    là où il en était.
 
 CLI (appelée par un DAG via DockerOperator) :
     python image_dedup.py <racine> [<racine2> …] [--base dir] [-o sortie.json] [--workers N]
@@ -50,6 +53,7 @@ import json
 import os
 import shutil
 import sys
+import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 
@@ -170,13 +174,22 @@ def _hash_to_int(h):
 
 def find_perceptual_duplicates(root, hash_method='dhash', threshold=5,
                                extensions=IMAGE_EXTENSIONS, workers=8, cache=None,
-                               base=None):
+                               base=None, exact_dest=None, on_move=None,
+                               checkpoint=None, checkpoint_every=120.0):
     """Groupes de *near-duplicates* par perceptual hash (imagehash).
 
     Détecte les mêmes photos ré-encodées / redimensionnées / EXIF modifiées — que
     l'exact rate. ⚠️ Peut produire des FAUX POSITIFS → groupes à **valider** (champ
     `decision: 'pending'`), jamais à supprimer en aveugle. Regroupe par distance de
-    Hamming ≤ `threshold` (0 = empreinte identique). Nécessite `imagehash` + Pillow."""
+    Hamming ≤ `threshold` (0 = empreinte identique). Nécessite `imagehash` + Pillow.
+
+    Traitement AU FIL DE L'EAU (rien n'est perdu sur interruption) :
+      - les images sont parcourues dans l'ordre de préférence (racines dans l'ordre donné,
+        puis chemin le plus court) → la 1ʳᵉ copie vue d'un contenu est celle à garder ;
+      - `exact_dest` : une image au SHA-256 d'une copie déjà vue est vérifiée (SHA-256
+        recalculé sur les deux fichiers) puis déplacée immédiatement dans `exact_dest`
+        (jamais supprimée) ; `on_move(rel, rel_gardé, cible)` est appelé à chaque fois ;
+      - `checkpoint(cache)` est appelé toutes les `checkpoint_every` s pendant le calcul."""
     try:
         import imagehash
         from PIL import Image
@@ -193,7 +206,13 @@ def find_perceptual_duplicates(root, hash_method='dhash', threshold=5,
         raise ValueError(f"hash perceptuel inconnu : {hash_method!r}")
 
     roots, root = _roots_and_base(root, base)
-    paths = list(_iter_images(roots, extensions))
+    rel_roots = [_rel(r, root) for r in roots]
+
+    def rank(rel):
+        for i, rr in enumerate(rel_roots):
+            if rr == '.' or rel == rr or rel.startswith(rr + '/'):
+                return i
+        return len(rel_roots)
 
     def _h(p):
         # une seule lecture : SHA-256 du contenu (identité stable si l'image est déplacée)
@@ -202,41 +221,79 @@ def find_perceptual_duplicates(root, hash_method='dhash', threshold=5,
             with open(p, 'rb') as f:
                 raw = f.read()
             with Image.open(io.BytesIO(raw)) as im:
-                return p, (hashfn(im), hashlib.sha256(raw).hexdigest())
+                return hashfn(im), hashlib.sha256(raw).hexdigest()
         except Exception:
-            return p, None
+            return None
 
-    # Cache optionnel (dict muté en place) : {rel → {size, mtime, hash}} pour CET algo.
-    # Une entrée n'est réutilisée que si taille + mtime sont inchangés.
-    hashes = {}  # path -> imagehash
-    shas = {}    # path -> sha256 du contenu
-    stats, to_hash = {}, []
-    for p in paths:
+    # Cache optionnel (dict muté en place) : {rel → {size, mtime, hash, sha256}} pour CET
+    # algo. Une entrée n'est réutilisée que si taille + mtime sont inchangés.
+    entries = []   # (path, rel, size, mtime, (imagehash, sha) en cache ou None)
+    for p in _iter_images(roots, extensions):
         try:
             st = os.stat(p)
         except OSError:
             continue
         rel = _rel(p, root)
-        stats[p] = (rel, st.st_size, int(st.st_mtime))
         c = cache.get(rel) if cache is not None else None
+        hit = None
         if (c and c.get('size') == st.st_size and c.get('mtime') == int(st.st_mtime)
                 and c.get('hash') and c.get('sha256')):
-            hashes[p] = imagehash.hex_to_hash(c['hash'])
-            shas[p] = c['sha256']
-        else:
-            to_hash.append(p)
+            hit = (imagehash.hex_to_hash(c['hash']), c['sha256'])
+        entries.append((p, rel, st.st_size, int(st.st_mtime), hit))
+    entries.sort(key=lambda e: (rank(e[1]), len(e[1]), e[1]))
+    n_hit = sum(1 for e in entries if e[4])
+    print(f"[perceptual] {len(entries)} images, {n_hit} en cache, "
+          f"{len(entries) - n_hit} à calculer", flush=True)
+
+    def _get(e):
+        return e, (e[4] or _h(e[0])), e[4] is None   # (entrée, résultat, fraîchement lu ?)
+
+    hashes = {}   # path -> imagehash
+    shas = {}     # path -> sha256 du contenu
+    keeper = {}   # sha -> [path gardé, rel, sha vérifié sur disque ?]
+    seen, moved = set(), 0
+    last_cp = time.monotonic()
+    with ThreadPoolExecutor(max_workers=max(1, workers)) as ex:
+        for i, ((p, rel, size, mtime, _hit), r, fresh) in enumerate(ex.map(_get, entries), 1):
+            if r is None:
+                continue
+            h, sha = r
+            k = keeper.get(sha) if exact_dest else None
+            if k:
+                try:
+                    if not k[2]:
+                        k[2] = file_sha256(k[0]) == sha
+                    same = (k[2] and os.path.getsize(k[0]) == size
+                            and (fresh or file_sha256(p) == sha))
+                    if same:
+                        dst = move_to_dir(p, exact_dest)
+                        moved += 1
+                        if cache is not None:
+                            cache.pop(rel, None)
+                        print(f"[auto-exact] {rel} → {os.path.basename(dst)} "
+                              f"(identique à {k[1]})", flush=True)
+                        if on_move:
+                            on_move(rel, k[1], dst)
+                        continue
+                except OSError as e:
+                    print(f"[auto-exact] échec {rel} : {e}", flush=True)
+            elif exact_dest:
+                keeper[sha] = [p, rel, fresh]
+            hashes[p], shas[p] = h, sha
+            seen.add(rel)
+            if cache is not None:
+                cache[rel] = {'size': size, 'mtime': mtime, 'hash': str(h), 'sha256': sha}
+                if checkpoint and time.monotonic() - last_cp >= checkpoint_every:
+                    checkpoint(cache)
+                    last_cp = time.monotonic()
+                    print(f"[perceptual] {i}/{len(entries)} traitées, cache sauvegardé"
+                          f"{f', {moved} copie(s) identique(s) déplacée(s)' if exact_dest else ''}",
+                          flush=True)
     if cache is not None:
-        print(f"[perceptual] {len(paths)} images, {len(hashes)} en cache, {len(to_hash)} à calculer")
-    if to_hash:
-        with ThreadPoolExecutor(max_workers=max(1, workers)) as ex:
-            for p, r in ex.map(_h, to_hash):
-                if r is not None:
-                    hashes[p], shas[p] = r
-    if cache is not None:
-        cache.clear()   # purge des fichiers disparus (déplacés / supprimés)
-        for p, h in hashes.items():
-            rel, size, mtime = stats[p]
-            cache[rel] = {'size': size, 'mtime': mtime, 'hash': str(h), 'sha256': shas[p]}
+        for rel in [r for r in cache if r not in seen]:   # fichiers disparus
+            del cache[rel]
+    if exact_dest:
+        print(f"[auto-exact] {moved} copie(s) identique(s) déplacée(s)", flush=True)
 
     # Union-find sur les empreintes DISTINCTES (bien moins nombreuses que les images).
     distinct = {str(h): h for h in hashes.values()}
@@ -298,12 +355,12 @@ def find_perceptual_duplicates(root, hash_method='dhash', threshold=5,
 
 
 def build_report(root, method='exact', hash_method='dhash', threshold=5, workers=8,
-                 cache=None, base=None):
+                 cache=None, base=None, **perceptual_opts):
     """Rapport JSON-able : méta + groupes de doublons (exact ou perceptuel)."""
     if method == 'perceptual':
         groups = find_perceptual_duplicates(root, hash_method=hash_method,
                                             threshold=threshold, workers=workers,
-                                            cache=cache, base=base)
+                                            cache=cache, base=base, **perceptual_opts)
         method_label = f'perceptual:{hash_method}'
     else:
         groups = find_exact_duplicates(root, workers=workers, base=base)
@@ -549,13 +606,29 @@ def main():
         cache = dict(prev_cache.get('files', {})) if same_algo and same_base else {}
     elif args.merge:
         cache = {}   # sert aussi à identifier les images (SHA-256) pour la fusion
+    out = args.output or os.path.join(base, 'duplicates.json')
+    opts = {}
+    if args.cache:
+        def _checkpoint(c):
+            write_json_atomic(args.cache, {'method': args.phash, 'root': base, 'files': c},
+                              indent=None)
+        opts['checkpoint'] = _checkpoint
+    if args.auto_move_exact and not args.dry_run:
+        journal = os.path.splitext(out)[0] + '.auto_moved.jsonl'
+
+        def _on_move(rel, kept, dst):
+            # journal append-only, écrit à CHAQUE déplacement (traçabilité même si le run casse)
+            with open(journal, 'a', encoding='utf-8') as f:
+                f.write(json.dumps({'at': datetime.now().isoformat(timespec='seconds'),
+                                    'moved': rel, 'identical_to': kept, 'to': dst},
+                                   ensure_ascii=False) + '\n')
+        opts.update(exact_dest=args.auto_move_exact, on_move=_on_move)
     try:
         report = build_report(roots, method=args.method, hash_method=args.phash,
                               threshold=args.threshold, workers=args.workers, cache=cache,
-                              base=base)
+                              base=base, **opts)
     except (RuntimeError, ValueError) as e:
         sys.exit(f"Erreur : {e}")
-    out = args.output or os.path.join(base, 'duplicates.json')
     if args.cache:
         write_json_atomic(args.cache, {'method': args.phash, 'root': base,
                                        'files': cache}, indent=None)
@@ -565,8 +638,9 @@ def main():
             report = merge_decisions(report, _load_json(out), cache=cache)
         except ValueError as e:
             sys.exit(f"Erreur : {e}")
-    if args.auto_move_exact:
-        auto_move_exact(report, args.auto_move_exact, dry_run=args.dry_run)
+    if args.auto_move_exact and args.dry_run:
+        # simulation : compte les copies identiques dans les groupes, sans rien déplacer
+        auto_move_exact(report, args.auto_move_exact, dry_run=True)
     if args.dry_run:
         print("--dry-run : rapport non écrit")
         return
