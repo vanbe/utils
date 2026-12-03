@@ -31,6 +31,8 @@ from concurrent.futures import ThreadPoolExecutor
 
 import imagehash
 from flask import Flask, request, send_file, redirect, abort, jsonify
+
+from image_dedup import file_sha256
 from PIL import Image, ImageOps
 
 app = Flask(__name__)
@@ -44,7 +46,10 @@ CFG = {}                   # rempli dans main()
 
 def _load():
     with open(CFG['candidates'], encoding='utf-8') as f:
-        return json.load(f)
+        data = json.load(f)
+    # la racine peut changer quand le rapport est régénéré (image_dedup --merge)
+    CFG['root'] = data.get('root', CFG.get('root', ''))
+    return data
 
 
 def _save(data):
@@ -286,6 +291,18 @@ def sim():
     return jsonify(out)
 
 
+def _remember_content(g, rels):
+    """Mémorise le SHA-256 des images jugées : la fusion des relances (image_dedup
+    --merge) les reconnaît ensuite même après déplacement (classement)."""
+    known = g.setdefault('sha256', {})
+    for rel in rels:
+        if rel not in known:
+            try:
+                known[rel] = file_sha256(_abspath(rel))
+            except OSError:
+                pass
+
+
 @app.route('/process', methods=['POST'])
 def process():
     payload = request.get_json(force=True)
@@ -300,10 +317,12 @@ def process():
                 continue
             if pg.get('ignored'):
                 g['decision'] = 'skipped'   # parqué hors file, rien déplacé
+                _remember_content(g, g['paths'])
                 skipped += 1
                 continue
             keep = set(pg.get('keep', []))
             discard = [r for r in g['paths'] if r not in keep]
+            _remember_content(g, g['paths'])   # avant tout déplacement
             if not discard:
                 g['decision'] = 'kept_all'   # tout gardé = pas un doublon
                 kept_all += 1

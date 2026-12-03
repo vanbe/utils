@@ -18,6 +18,10 @@ Algorithme exact (efficace, pas de O(n²)) :
   3. SHA-256 (en threads, I/O-bound) des seuls candidats (taille partagée) ;
   4. regroupement par hash ; un groupe de ≥2 chemins = doublons.
 
+**Plusieurs racines** : `image_dedup.py <racine1> <racine2> … [--base <dir>]` — les chemins
+du rapport sont relatifs à la base commune (défaut = ancêtre commun), p. ex. pour couvrir
+à la fois une collection classée et un dossier de tri.
+
 **Relances incrémentales (perceptuel)** :
   - `--cache <fichier>` : empreintes mémorisées `{chemin → size, mtime, hash}` ; seules les
     images nouvelles / modifiées sont re-décodées (1ᵉʳ run lourd, suivants ~gratuits).
@@ -25,15 +29,18 @@ Algorithme exact (efficace, pas de O(n²)) :
     déjà tranchés (`reviewed` / `kept_all` / `skipped`) sont conservés tels quels, et un
     groupe recalculé dont **toutes** les images ont déjà été jugées ensemble n'est pas
     reproposé : seuls reviennent en `pending` les groupes contenant une image nouvelle.
+    Les images sont identifiées par leur **contenu** (SHA-256), pas par leur chemin : une
+    image gardée puis déplacée (classée) reste reconnue comme déjà jugée.
 
 CLI (appelée par un DAG via DockerOperator) :
-    python image_dedup.py <racine_photos> [-o sortie.json] [--workers N]
+    python image_dedup.py <racine> [<racine2> …] [--base dir] [-o sortie.json] [--workers N]
                           [--method perceptual] [--cache hashes.json] [--merge]
 → écrit un JSON des groupes de chemins **relatifs** identiques, par défaut à la
   racine des photos (`<racine>/duplicates.json`).
 """
 import argparse
 import hashlib
+import io
 import json
 import os
 import sys
@@ -74,23 +81,40 @@ def are_identical(path_a, path_b):
     return file_sha256(path_a) == file_sha256(path_b)
 
 
+def _roots_and_base(root, base=None):
+    """`root` = chemin ou liste de chemins → (racines absolues, base des chemins relatifs)."""
+    roots = [os.path.abspath(r) for r in ([root] if isinstance(root, str) else root)]
+    if base:
+        return roots, os.path.abspath(base)
+    return roots, (roots[0] if len(roots) == 1 else os.path.commonpath(roots))
+
+
+def _rel(path, base):
+    return os.path.relpath(path, base).replace(os.sep, '/')
+
+
 def _iter_images(root, extensions):
+    for r in ([root] if isinstance(root, str) else root):
+        yield from _iter_one(r, extensions)
+
+
+def _iter_one(root, extensions):
     for dirpath, _dirs, filenames in os.walk(root):
         for name in filenames:
             if os.path.splitext(name)[1].lower() in extensions:
                 yield os.path.join(dirpath, name)
 
 
-def find_exact_duplicates(root, extensions=IMAGE_EXTENSIONS, workers=8):
+def find_exact_duplicates(root, extensions=IMAGE_EXTENSIONS, workers=8, base=None):
     """Renvoie la liste des groupes de doublons exacts sous `root`.
 
     Chaque groupe : {'hash': <sha256>, 'size': <octets>, 'paths': [rel, ...]}
     (≥2 chemins relatifs, triés)."""
-    root = os.path.abspath(root)
+    roots, root = _roots_and_base(root, base)
 
     # 1) collecte (path, size)
     by_size = {}
-    for path in _iter_images(root, extensions):
+    for path in _iter_images(roots, extensions):
         try:
             by_size.setdefault(os.path.getsize(path), []).append(path)
         except OSError:
@@ -124,7 +148,7 @@ def find_exact_duplicates(root, extensions=IMAGE_EXTENSIONS, workers=8):
             groups.append({
                 'hash': hx,
                 'size': os.path.getsize(paths[0]),
-                'paths': sorted(os.path.relpath(p, root).replace(os.sep, '/') for p in paths),
+                'paths': sorted(_rel(p, root) for p in paths),
             })
     groups.sort(key=lambda g: g['paths'][0])
     return groups
@@ -139,7 +163,8 @@ def _hash_to_int(h):
 
 
 def find_perceptual_duplicates(root, hash_method='dhash', threshold=5,
-                               extensions=IMAGE_EXTENSIONS, workers=8, cache=None):
+                               extensions=IMAGE_EXTENSIONS, workers=8, cache=None,
+                               base=None):
     """Groupes de *near-duplicates* par perceptual hash (imagehash).
 
     Détecte les mêmes photos ré-encodées / redimensionnées / EXIF modifiées — que
@@ -161,44 +186,51 @@ def find_perceptual_duplicates(root, hash_method='dhash', threshold=5,
     if hashfn is None:
         raise ValueError(f"hash perceptuel inconnu : {hash_method!r}")
 
-    root = os.path.abspath(root)
-    paths = list(_iter_images(root, extensions))
+    roots, root = _roots_and_base(root, base)
+    paths = list(_iter_images(roots, extensions))
 
     def _h(p):
+        # une seule lecture : SHA-256 du contenu (identité stable si l'image est déplacée)
+        # + empreinte perceptuelle
         try:
-            with Image.open(p) as im:
-                return p, hashfn(im)
+            with open(p, 'rb') as f:
+                raw = f.read()
+            with Image.open(io.BytesIO(raw)) as im:
+                return p, (hashfn(im), hashlib.sha256(raw).hexdigest())
         except Exception:
             return p, None
 
     # Cache optionnel (dict muté en place) : {rel → {size, mtime, hash}} pour CET algo.
     # Une entrée n'est réutilisée que si taille + mtime sont inchangés.
     hashes = {}  # path -> imagehash
+    shas = {}    # path -> sha256 du contenu
     stats, to_hash = {}, []
     for p in paths:
         try:
             st = os.stat(p)
         except OSError:
             continue
-        rel = os.path.relpath(p, root).replace(os.sep, '/')
+        rel = _rel(p, root)
         stats[p] = (rel, st.st_size, int(st.st_mtime))
         c = cache.get(rel) if cache is not None else None
-        if c and c.get('size') == st.st_size and c.get('mtime') == int(st.st_mtime) and c.get('hash'):
+        if (c and c.get('size') == st.st_size and c.get('mtime') == int(st.st_mtime)
+                and c.get('hash') and c.get('sha256')):
             hashes[p] = imagehash.hex_to_hash(c['hash'])
+            shas[p] = c['sha256']
         else:
             to_hash.append(p)
     if cache is not None:
         print(f"[perceptual] {len(paths)} images, {len(hashes)} en cache, {len(to_hash)} à calculer")
     if to_hash:
         with ThreadPoolExecutor(max_workers=max(1, workers)) as ex:
-            for p, h in ex.map(_h, to_hash):
-                if h is not None:
-                    hashes[p] = h
+            for p, r in ex.map(_h, to_hash):
+                if r is not None:
+                    hashes[p], shas[p] = r
     if cache is not None:
         cache.clear()   # purge des fichiers disparus (déplacés / supprimés)
         for p, h in hashes.items():
             rel, size, mtime = stats[p]
-            cache[rel] = {'size': size, 'mtime': mtime, 'hash': str(h)}
+            cache[rel] = {'size': size, 'mtime': mtime, 'hash': str(h), 'sha256': shas[p]}
 
     # Union-find sur les empreintes DISTINCTES (bien moins nombreuses que les images).
     distinct = {str(h): h for h in hashes.values()}
@@ -245,13 +277,14 @@ def find_perceptual_duplicates(root, hash_method='dhash', threshold=5,
     groups = []
     for members in clusters.values():
         if len(members) > 1:
-            rels = sorted(os.path.relpath(p, root).replace(os.sep, '/') for p in members)
+            rels = sorted(_rel(p, root) for p in members)
             gid = hashlib.sha1('\n'.join(rels).encode('utf-8')).hexdigest()[:12]
             groups.append({
                 'id':        gid,         # id stable (hash des chemins) pour la revue
                 'method':    hash_method,
                 'threshold': threshold,
                 'paths':     rels,
+                'sha256':    {_rel(p, root): shas[p] for p in members},  # identité contenu
                 'decision':  'pending',   # à valider (anti faux-positif)
             })
     groups.sort(key=lambda g: g['paths'][0])
@@ -259,19 +292,20 @@ def find_perceptual_duplicates(root, hash_method='dhash', threshold=5,
 
 
 def build_report(root, method='exact', hash_method='dhash', threshold=5, workers=8,
-                 cache=None):
+                 cache=None, base=None):
     """Rapport JSON-able : méta + groupes de doublons (exact ou perceptuel)."""
     if method == 'perceptual':
         groups = find_perceptual_duplicates(root, hash_method=hash_method,
                                             threshold=threshold, workers=workers,
-                                            cache=cache)
+                                            cache=cache, base=base)
         method_label = f'perceptual:{hash_method}'
     else:
-        groups = find_exact_duplicates(root, workers=workers)
+        groups = find_exact_duplicates(root, workers=workers, base=base)
         method_label = 'sha256'
     report = {
         'method': method_label,
-        'root': os.path.abspath(root),
+        'root': _roots_and_base(root, base)[1],
+        'roots': _roots_and_base(root, base)[0],
         'generated_at': datetime.now().isoformat(timespec='seconds'),
         'group_count': len(groups),
         'redundant_files': sum(len(g['paths']) - 1 for g in groups),
@@ -285,29 +319,73 @@ def build_report(root, method='exact', hash_method='dhash', threshold=5, workers
 DECIDED = ('reviewed', 'kept_all', 'skipped')
 
 
-def merge_decisions(report, previous):
+def _rebase_paths(group, prefix):
+    """Préfixe tous les chemins d'un groupe (ancien rapport à racine plus profonde)."""
+    j = lambda r: f"{prefix}/{r}"
+    g = dict(group)
+    for k in ('paths', 'kept', 'moved_to_doublons'):
+        if k in g:
+            g[k] = [j(r) for r in g[k]]
+    if 'sha256' in g:
+        g['sha256'] = {j(r): v for r, v in g['sha256'].items()}
+    return g
+
+
+def merge_decisions(report, previous, cache=None):
     """Fusionne un rapport perceptuel recalculé avec le précédent (décisions de revue).
 
     - les groupes déjà tranchés du précédent sont conservés (historique) ;
-    - un groupe recalculé dont toutes les images figuraient déjà dans UN même groupe
-      tranché est écarté (déjà jugé : p. ex. les images gardées d'un groupe revu) ;
+    - un groupe recalculé dont toutes les images (par CONTENU, SHA-256) figuraient déjà
+      dans UN même groupe tranché est écarté (déjà jugé), même si elles ont été déplacées ;
     - les autres (≥1 image nouvelle, ou regroupement inédit) sont `pending`.
-    Les id étant le hash des chemins, un groupe inchangé garde son id."""
-    prev_groups = (previous or {}).get('groups', [])
-    decided = [g for g in prev_groups if g.get('decision') in DECIDED]
-    by_path = {}
+    Si le précédent avait une racine plus profonde (p. ex. un seul sous-dossier), ses
+    chemins sont rebasés. Les SHA-256 manquants d'un groupe tranché sont complétés depuis
+    `cache` (chemin, sinon nom de fichier s'il est unique) puis mémorisés dans le groupe."""
+    previous = previous or {}
+    prev_groups = previous.get('groups', [])
+    new_root, old_root = report.get('root'), previous.get('root')
+    if old_root and new_root and os.path.abspath(old_root) != os.path.abspath(new_root):
+        prefix = os.path.relpath(old_root, new_root).replace(os.sep, '/')
+        if prefix.startswith('..'):
+            raise ValueError(f"racine précédente {old_root} hors de {new_root} : fusion impossible")
+        prev_groups = [_rebase_paths(g, prefix) for g in prev_groups]
+        print(f"[merge] chemins précédents rebasés sous « {prefix}/ »")
+
+    # chemin → sha (cache + groupes recalculés), et nom de fichier → sha si unique
+    by_rel = {r: e['sha256'] for r, e in (cache or {}).items() if e.get('sha256')}
+    for g in report['groups']:
+        by_rel.update(g.get('sha256', {}))
+    by_name, dup_names = {}, set()
+    for r, sha in by_rel.items():
+        n = r.rsplit('/', 1)[-1]
+        if n in by_name and by_name[n] != sha:
+            dup_names.add(n)
+        by_name[n] = sha
+
+    decided = [dict(g) for g in prev_groups if g.get('decision') in DECIDED]
+    by_sha = {}
     for i, g in enumerate(decided):
-        for rel in g['paths']:
-            by_path.setdefault(rel, []).append(i)
-    decided_ids = {g['id'] for g in decided}
+        known = dict(g.get('sha256', {}))
+        for r in g['paths']:
+            if r not in known:
+                n = r.rsplit('/', 1)[-1]
+                sha = by_rel.get(r) or (by_name.get(n) if n not in dup_names else None)
+                if sha:
+                    known[r] = sha
+        g['sha256'] = known
+        for sha in set(known.values()):
+            by_sha.setdefault(sha, []).append(i)
+
     fresh, dropped = [], 0
     for g in report['groups']:
-        paths = set(g['paths'])
-        cands = by_path.get(g['paths'][0], [])
-        if g['id'] in decided_ids or any(paths <= set(decided[i]['paths']) for i in cands):
+        content = {g.get('sha256', {}).get(r) for r in g['paths']}
+        judged = None not in content and any(
+            content <= set(decided[i]['sha256'].values())
+            for sha in content for i in by_sha.get(sha, []))
+        if judged:
             dropped += 1
-            continue
-        fresh.append(g)
+        else:
+            fresh.append(g)
     groups = sorted(fresh + decided, key=lambda g: g['paths'][0])
     pending = [g for g in groups if g.get('decision') == 'pending']
     out = dict(report)
@@ -354,9 +432,11 @@ def _load_json(path):
 def main():
     ap = argparse.ArgumentParser(
         description="Doublons d'images → JSON des groupes de chemins relatifs.")
-    ap.add_argument('root', help='Dossier racine des photos (parcours récursif)')
+    ap.add_argument('roots', nargs='+', metavar='root',
+                    help='Dossier(s) racine des photos (parcours récursif)')
+    ap.add_argument('--base', help='Base des chemins relatifs (défaut : ancêtre commun des racines)')
     ap.add_argument('-o', '--output',
-                    help='Chemin du JSON de sortie (défaut: <root>/duplicates.json)')
+                    help='Chemin du JSON de sortie (défaut: <base>/duplicates.json)')
     ap.add_argument('--method', choices=['exact', 'perceptual'], default='exact',
                     help='exact = SHA-256 (0 faux positif) ; perceptual = near-duplicates '
                          '(imagehash, à valider). Défaut: exact.')
@@ -371,8 +451,10 @@ def main():
                     help='Perceptuel : conserver les décisions de revue du JSON de sortie existant')
     args = ap.parse_args()
 
-    if not os.path.isdir(args.root):
-        sys.exit(f"Dossier introuvable : {args.root}")
+    for r in args.roots:
+        if not os.path.isdir(r):
+            sys.exit(f"Dossier introuvable : {r}")
+    roots, base = _roots_and_base(args.roots, args.base)
     if (args.cache or args.merge) and args.method != 'perceptual':
         sys.exit("--cache / --merge ne s'appliquent qu'à --method perceptual")
 
@@ -380,19 +462,26 @@ def main():
     if args.cache:
         prev_cache = _load_json(args.cache) or {}
         same_algo = prev_cache.get('method') == args.phash
-        cache = dict(prev_cache.get('files', {})) if same_algo else {}
+        same_base = prev_cache.get('root') == base
+        cache = dict(prev_cache.get('files', {})) if same_algo and same_base else {}
+    elif args.merge:
+        cache = {}   # sert aussi à identifier les images (SHA-256) pour la fusion
     try:
-        report = build_report(args.root, method=args.method, hash_method=args.phash,
-                              threshold=args.threshold, workers=args.workers, cache=cache)
+        report = build_report(roots, method=args.method, hash_method=args.phash,
+                              threshold=args.threshold, workers=args.workers, cache=cache,
+                              base=base)
     except (RuntimeError, ValueError) as e:
         sys.exit(f"Erreur : {e}")
-    out = args.output or os.path.join(args.root, 'duplicates.json')
+    out = args.output or os.path.join(base, 'duplicates.json')
     if args.cache:
-        write_json_atomic(args.cache, {'method': args.phash, 'root': os.path.abspath(args.root),
+        write_json_atomic(args.cache, {'method': args.phash, 'root': base,
                                        'files': cache}, indent=None)
     if args.merge:
         # relu JUSTE avant d'écrire : capte les décisions prises pendant le calcul
-        report = merge_decisions(report, _load_json(out))
+        try:
+            report = merge_decisions(report, _load_json(out), cache=cache)
+        except ValueError as e:
+            sys.exit(f"Erreur : {e}")
     write_json_atomic(out, report)
     print(f"[{report['method']}] {report['group_count']} groupe(s), "
           f"{report['redundant_files']} fichier(s) redondant(s) → {out}")
