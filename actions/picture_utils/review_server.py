@@ -24,18 +24,12 @@ import shutil
 import threading
 import urllib.parse
 
-from concurrent.futures import ThreadPoolExecutor
-
-import imagehash
-from flask import Flask, request, send_file, redirect, abort, jsonify
+from flask import Flask, request, send_file, redirect, abort
 from PIL import Image, ImageOps
 
 app = Flask(__name__)
 _LOCK = threading.Lock()
 _THUMB_CACHE = {}          # relpath -> JPEG bytes
-_HASH_CACHE = {}           # relpath -> imagehash (même algo que la détection)
-_HASHFN = {'ahash': imagehash.average_hash, 'phash': imagehash.phash,
-           'dhash': imagehash.dhash, 'whash': imagehash.whash}
 CFG = {}                   # rempli dans main()
 
 
@@ -96,9 +90,6 @@ PAGE = """<!doctype html><html><head><meta charset="utf-8">
   .im:not(.keep) .x{{display:flex}}
   .group.ignored .im .x{{display:none}}
   .im .sz{{position:absolute;bottom:0;left:0;background:#000a;padding:1px 4px;font-size:10px}}
-  .im .sim{{position:absolute;top:0;right:0;background:#000c;padding:1px 5px;font-size:11px;
-    font-weight:700;border-radius:0 2px 0 4px}}
-  .sim.s100{{color:#2d6}} .sim.s95{{color:#9e6}} .sim.s90{{color:#ec4}} .sim.slow{{color:#f84}}
 </style></head><body>
 <header>
   <b>Revue near-duplicates</b>
@@ -108,7 +99,7 @@ PAGE = """<!doctype html><html><head><meta charset="utf-8">
     <span>page {page1}/{pages} <span class="muted">({n} ici)</span></span>
     <a class="pg {nextdis}" href="/?page={next}">Suiv. ›</a>
   </span>
-  <span class="muted">· % = similarité (dhash) vs l'image réf. · clic = <span style="color:#2d6">garder</span> · par groupe : <span style="color:#2d6">✓ tout</span> / <span style="color:#c33">⊘ ignorer</span> · autres → Doublons/</span>
+  <span class="muted">· clic = <span style="color:#2d6">garder</span> · par groupe : <span style="color:#2d6">✓ tout</span> / <span style="color:#c33">⊘ ignorer</span> · autres → Doublons/</span>
   <span class="sizectl">Vignettes
     <button type="button" data-th="110" onclick="setTh(110,this)">S</button>
     <button type="button" data-th="150" onclick="setTh(150,this)">M</button>
@@ -131,17 +122,6 @@ function setTh(px,btn){{ document.documentElement.style.setProperty('--th',px+'p
 (function(){{ const px=localStorage.getItem('th')||'150';
   document.documentElement.style.setProperty('--th',px+'px');
   document.querySelectorAll('.sizectl button').forEach(b=>b.classList.toggle('on',b.dataset.th===px)); }})();
-function simClass(p){{ return p>=100?'s100':p>=95?'s95':p>=90?'s90':'slow'; }}
-document.querySelectorAll('.group').forEach(g=>{{
-  fetch('/sim?id='+encodeURIComponent(g.dataset.id)).then(r=>r.json()).then(m=>{{
-    g.querySelectorAll('.im').forEach(i=>{{
-      const v=m[i.dataset.path]; if(v===undefined||v===null) return;
-      const b=i.querySelector('.sim');
-      if(i.dataset.ref) {{ b.textContent='réf.'; b.className='sim s100'; }}
-      else {{ b.textContent=v+' %'; b.className='sim '+simClass(v); }}
-    }});
-  }}).catch(()=>{{}});
-}});
 function submitBatch(){{
   const groups=[...document.querySelectorAll('.group')].map(g=>(
     g.classList.contains('ignored')
@@ -161,17 +141,21 @@ function submitBatch(){{
 
 def _card(group):
     ims = []
-    sizes = _sizes(group['paths'])
+    sizes = {}
+    for rel in group['paths']:
+        try:
+            sizes[rel] = os.path.getsize(_abspath(rel))
+        except OSError:
+            sizes[rel] = 0
     keep_default = max(group['paths'], key=lambda r: sizes.get(r, 0))  # la plus grosse
     for rel in group['paths']:
         q = urllib.parse.quote(rel)
         kb = sizes.get(rel, 0) // 1024
         cls = 'im keep' if rel == keep_default else 'im'
-        ref = ' data-ref="1"' if rel == keep_default else ''
         ims.append(
-            f'<div class="{cls}" data-path="{rel}"{ref} onclick="toggle(this)">'
+            f'<div class="{cls}" data-path="{rel}" onclick="toggle(this)">'
             f'<img loading="lazy" src="/thumb?p={q}"><div class="x">✕</div>'
-            f'<div class="sim"></div><div class="sz">{kb} Ko</div></div>')
+            f'<div class="sz">{kb} Ko</div></div>')
     tools = ('<div class="gtools">'
              '<button type="button" class="gb gb-keep" onclick="keepAll(this)">✓ tout garder</button>'
              '<button type="button" class="gb gb-ign" onclick="toggleIgnore(this)">⊘ ignorer</button>'
@@ -210,71 +194,22 @@ def thumb():
     with _LOCK:
         if rel in _THUMB_CACHE:
             return send_file(io.BytesIO(_THUMB_CACHE[rel]), mimetype='image/jpeg')
-    if not os.path.isfile(_abspath(rel)):
+    path = _abspath(rel)
+    if not os.path.isfile(path):
         abort(404)
-    data, _h = _render(rel)
-    if data is None:
-        abort(415)
-    return send_file(io.BytesIO(data), mimetype='image/jpeg')
-
-
-def _render(rel, method='dhash'):
-    """Ouvre l'image UNE fois : empreinte perceptuelle (sur l'image brute, comme
-    image_dedup) + vignette. Les deux sont mises en cache."""
-    with _LOCK:
-        data, h = _THUMB_CACHE.get(rel), _HASH_CACHE.get(rel)
-    if data is not None and h is not None:
-        return data, h
     try:
-        with Image.open(_abspath(rel)) as im:
-            h = _HASHFN.get(method, imagehash.dhash)(im)
+        with Image.open(path) as im:
             im = ImageOps.exif_transpose(im).convert('RGB')
             im.thumbnail((280, 280))
             buf = io.BytesIO()
             im.save(buf, 'JPEG', quality=80)
             data = buf.getvalue()
     except Exception:
-        return None, None
+        abort(415)
     with _LOCK:
         if len(_THUMB_CACHE) < 4000:
             _THUMB_CACHE[rel] = data
-        if len(_HASH_CACHE) < 50000:
-            _HASH_CACHE[rel] = h
-    return data, h
-
-
-def _sizes(paths):
-    out = {}
-    for rel in paths:
-        try:
-            out[rel] = os.path.getsize(_abspath(rel))
-        except OSError:
-            out[rel] = 0
-    return out
-
-
-@app.route('/sim')
-def sim():
-    """% de similarité de chaque image du groupe vs la référence (la plus grosse,
-    pré-sélectionnée) = 1 − distance de Hamming / nb de bits de l'empreinte."""
-    gid = request.args.get('id', '')
-    g = next((x for x in _load().get('groups', []) if x.get('id') == gid), None)
-    if not g:
-        abort(404)
-    method = g.get('method', 'dhash')
-    sizes = _sizes(g['paths'])
-    ref = max(g['paths'], key=lambda r: sizes.get(r, 0))
-    with ThreadPoolExecutor(max_workers=4) as ex:
-        hashes = dict(zip(g['paths'], (h for _d, h in ex.map(lambda r: _render(r, method), g['paths']))))
-    href = hashes.get(ref)
-    out = {}
-    for rel, h in hashes.items():
-        if h is None or href is None:
-            out[rel] = None
-        else:
-            bits = h.hash.size
-            out[rel] = round(100 * (1 - (h - href) / bits), 1)
-    return jsonify(out)
+    return send_file(io.BytesIO(data), mimetype='image/jpeg')
 
 
 @app.route('/process', methods=['POST'])
