@@ -31,7 +31,7 @@ from concurrent.futures import ThreadPoolExecutor
 import imagehash
 from flask import Flask, request, send_file, redirect, abort, jsonify
 
-from image_dedup import file_sha256, move_to_dir
+from image_dedup import file_sha256, move_to_dir, perceptual_hash
 from PIL import Image, ImageOps
 
 app = Flask(__name__)
@@ -240,7 +240,9 @@ def _render(rel, method='dhash'):
         return data, h
     try:
         with Image.open(_abspath(rel)) as im:
-            h = _HASHFN.get(method, imagehash.dhash)(im)
+            h = perceptual_hash(im, _HASHFN.get(method, imagehash.dhash))
+        with Image.open(_abspath(rel)) as im:   # ré-ouvert : le draft a pu réduire l'image
+            im.draft('RGB', (560, 560))
             im = ImageOps.exif_transpose(im).convert('RGB')
             im.thumbnail((280, 280))
             buf = io.BytesIO()

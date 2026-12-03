@@ -98,6 +98,21 @@ def are_identical(path_a, path_b):
     return file_sha256(path_a) == file_sha256(path_b)
 
 
+# Au-delà, un JPEG est décodé directement en niveaux de gris à 1/4 de la résolution (mode
+# draft natif du JPEG) : ~3 Mo au lieu de ~200 Mo pour une photo 50 MP. L'empreinte étant
+# calculée sur une réduction 9×8 (dhash) / 32×32 (phash), le résultat est équivalent.
+DRAFT_ABOVE_PIXELS = 24_000_000
+
+
+def perceptual_hash(im, hashfn):
+    """Empreinte perceptuelle d'une image PIL ouverte, à mémoire bornée (voir
+    DRAFT_ABOVE_PIXELS). Partagée par la détection et l'UI de revue (mêmes valeurs)."""
+    w, h = im.size
+    if im.format == 'JPEG' and w * h > DRAFT_ABOVE_PIXELS:
+        im.draft('L', (w // 4, h // 4))
+    return hashfn(im)
+
+
 def _roots_and_base(root, base=None):
     """`root` = chemin ou liste de chemins → (racines absolues, base des chemins relatifs)."""
     roots = [os.path.abspath(r) for r in ([root] if isinstance(root, str) else root)]
@@ -229,7 +244,7 @@ def find_perceptual_duplicates(root, hash_method='dhash', threshold=5,
         try:
             sha = file_sha256(p)
             with Image.open(p) as im:
-                return hashfn(im), sha
+                return perceptual_hash(im, hashfn), sha
         except Exception:
             return None
 
