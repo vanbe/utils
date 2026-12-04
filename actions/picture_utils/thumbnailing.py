@@ -24,6 +24,20 @@ Usage
   --mirror                Delete output thumbnails whose source is gone (needs -o)
   --dry-run               Preview orphan deletions only; no generation, no deletion
   --allow-empty           Permit mirror pruning even when the source is empty
+  --map SRC=SUBDIR        Extra source mirrored into <output>/SUBDIR (repeatable);
+                          one shared mirror: no source prunes another's thumbnails
+  --exclude RELPATH       Skip a sub-folder of the sources (relative path, repeatable)
+  --verify                Deep check of up-to-date thumbnails (EXIF / video dates)
+  --max-delete-ratio R    Abort mirror pruning above this fraction of outputs (0.25)
+
+Incremental & mirror semantics
+------------------------------
+A thumbnail is up to date when its mtime equals its source's (the source mtime is
+copied onto it) — a single stat() per file, nothing opened. When the source changed
+(edited, rotated, replaced) the thumbnail is fully REGENERATED, not just re-tagged,
+so pixel-level edits (lossless rotation…) are mirrored. A moved / renamed / deleted
+source yields a new thumbnail at its new place and the old one is pruned (--mirror).
+Images are processed before videos (cheap first, slow encodes last).
 """
 
 import os
@@ -432,7 +446,7 @@ def create_compressed_video(
 # ---------------------------------------------------------------------------
 
 def _process_one(task: tuple) -> str:
-    (img_path, out_path, size, video_size, quality, overwrite,
+    (img_path, out_path, size, video_size, quality, overwrite, verify,
      counter, total, lock, gpu_sem, gpu_available, etd) = task
 
     def log(icon: str, msg: str):
@@ -444,11 +458,22 @@ def _process_one(task: tuple) -> str:
         sys.stdout.flush()
 
     try:
-        src_meta = extract_metadata(img_path)
         is_video = img_path.suffix.lower() in VIDEO_EXTS
+        if not overwrite and not verify:
+            # Fast path : stat() des deux fichiers, rien n'est ouvert.
+            try:
+                if abs(out_path.stat().st_mtime - img_path.stat().st_mtime) <= 2:
+                    with lock:
+                        counter[0] += 1
+                    return 'skipped'
+            except FileNotFoundError:
+                pass
+        src_meta = extract_metadata(img_path)
 
-        if out_path.exists():
-            if not overwrite:
+        # Source modifiée (mtime ≠) → régénération complète, jamais une simple recopie des
+        # métadonnées (une rotation qui réécrit les pixels ne serait pas reflétée).
+        if out_path.exists() and abs(out_path.stat().st_mtime - src_meta.get('mtime', 0)) <= 2:
+            if not overwrite and verify:
                 if metadata_matches(src_meta, out_path, img_path, etd):
                     # Thumbnail valid — count silently and skip
                     with lock:
@@ -482,55 +507,83 @@ def _process_one(task: tuple) -> str:
 # Mirror / orphan pruning
 # ---------------------------------------------------------------------------
 
-def _prune_orphans(out_root: Path, expected: set, dry_run: bool) -> tuple:
-    """Delete files under out_root that are not in the expected set, then remove
-    empty directories (deepest first). Returns (files_deleted, dirs_removed).
+def _prune_orphans(out_root: Path, expected: set, dry_run: bool,
+                   max_delete_ratio: float = 1.0) -> tuple:
+    """Delete files under out_root that are not in the expected set (normalised path
+    strings), then remove empty directories (deepest first). Returns
+    (files_deleted, dirs_removed). os.walk + string compare: no per-file stat/resolve
+    (costly on network shares).
 
     In dry-run mode nothing is touched; deletions are only logged. Note that
     empty-dir detection in dry-run only catches dirs that are *already* empty,
     since the would-be-deleted files still exist."""
     files_deleted = 0
     dirs_removed = 0
-
-    for f in out_root.rglob('*'):
-        try:
-            if not f.is_file():
-                continue
-            if 'thumbnails' in f.relative_to(out_root).parts:
-                continue  # never touch nested thumbnails/ dirs (mirrors source skip rule)
-            if f.resolve() in expected:
-                continue
-        except Exception:
+    # 1ʳᵉ passe : inventaire (aucune suppression) → garde-fou anti-suppression massive
+    orphans, total, all_dirs = [], 0, []
+    for dirpath, dirnames, filenames in os.walk(out_root):
+        rel = os.path.relpath(dirpath, out_root)
+        if 'thumbnails' in Path(rel).parts:
+            dirnames[:] = []
             continue
+        all_dirs.extend(os.path.join(dirpath, d) for d in dirnames)
+        for name in filenames:
+            total += 1
+            f = os.path.normpath(os.path.join(dirpath, name))
+            if f not in expected:
+                orphans.append(f)
+    if total and len(orphans) / total > max_delete_ratio and not dry_run:
+        print(f"⚠  Mirror prune ABORTED: {len(orphans)}/{total} files "
+              f"({100 * len(orphans) / total:.0f} %) would be deleted, above the "
+              f"{100 * max_delete_ratio:.0f} % safety limit (share issue?). Re-run with "
+              "--max-delete-ratio 1 if intentional.")
+        return 0, 0
+    for f in orphans:
         if dry_run:
             print(f'🗑  would delete orphan: {f}')
             files_deleted += 1
             continue
         try:
-            f.unlink()
+            os.unlink(f)
             print(f'🗑  deleted orphan: {f}')
             files_deleted += 1
         except Exception as e:
             print(f'✗ could not delete {f}: {e}')
 
-    dirs = sorted(
-        (p for p in out_root.rglob('*') if p.is_dir()),
-        key=lambda p: len(p.parts), reverse=True,
-    )
-    for d in dirs:
+    for d in sorted(all_dirs, key=lambda p: p.count(os.sep), reverse=True):
         try:
-            if any(d.iterdir()):
+            if os.listdir(d):
                 continue
             if dry_run:
                 print(f'🗑  would remove empty dir: {d}')
             else:
-                d.rmdir()
+                os.rmdir(d)
                 print(f'🗑  removed empty dir: {d}')
             dirs_removed += 1
         except Exception:
             pass
 
     return files_deleted, dirs_removed
+
+
+def _list_media(root: Path, recursive: bool, excludes: list) -> list:
+    """Media files under root (os.walk: no stat per entry), skipping thumbnails/ dirs
+    and excluded sub-paths (relative to root)."""
+    excl = [e.strip('/').replace('\\', '/') for e in excludes if e.strip('/')]
+    out = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        rel = os.path.relpath(dirpath, root).replace(os.sep, '/')
+        rel = '' if rel == '.' else rel
+        keep = []
+        for d in dirnames:
+            r = f'{rel}/{d}' if rel else d
+            if d == 'thumbnails' or any(r == e or r.startswith(e + '/') for e in excl):
+                continue
+            keep.append(d)
+        dirnames[:] = keep if recursive else []
+        out.extend(Path(dirpath) / n for n in filenames
+                   if os.path.splitext(n)[1].lower() in MEDIA_EXTS)
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -549,25 +602,48 @@ def thumbnail_images(
     mirror=False,
     dry_run=False,
     allow_empty=False,
+    extra_sources=(),
+    excludes=(),
+    verify=False,
+    max_delete_ratio=0.25,
 ):
-    root = Path(root_folder)
-    if not root.exists():
-        print(f"Error: '{root_folder}' does not exist")
-        return
+    """root_folder → output_folder ; extra_sources = [(src, subdir)] mirrored into
+    output_folder/subdir. All sources share ONE mirror (one expected set)."""
+    sources = [(Path(root_folder), '')] + [(Path(s), d) for s, d in extra_sources]
+    for src, _ in sources:
+        if not src.exists():
+            print(f"Error: '{src}' does not exist")
+            return
 
     out_root = Path(output_folder) if output_folder else None
 
     if mirror and out_root is None:
         print("Warning: --mirror requires an output folder (-o); mirror disabled.")
         mirror = False
+    if extra_sources and out_root is None:
+        print("Error: --map requires an output folder (-o).")
+        return
 
-    pattern = '**/*' if recursive else '*'
-    media = sorted(
-        p for p in root.glob(pattern)
-        if p.is_file()
-        and p.suffix.lower() in MEDIA_EXTS
-        and 'thumbnails' not in p.relative_to(root).parts   # skip existing thumbnail dirs
-    )
+    media_src = {}   # media path -> (source root, output subdir)
+    unreachable = []
+    for src, sub in sources:
+        # Dossier source SANS AUCUNE entrée = partage probablement démonté → pas de prune.
+        # (Un dossier qui ne contient plus que des sous-dossiers vides reste valide : c'est
+        # le cas normal d'un dossier de tri entièrement classé.)
+        try:
+            if not os.listdir(src):
+                unreachable.append(str(src))
+        except OSError:
+            unreachable.append(str(src))
+        for p in _list_media(src, recursive, list(excludes)):
+            media_src[p] = (src, sub)
+    # images first (cheap), videos last (slow encodes), then by path
+    media = sorted(media_src, key=lambda p: (p.suffix.lower() in VIDEO_EXTS, str(p)))
+    if unreachable and media and mirror and not allow_empty:
+        print(f"⚠  Source folder empty/unreadable: {', '.join(unreachable)} — mirror prune "
+              "disabled for this run (unmounted share?). Use --allow-empty if intentional.")
+        mirror = False
+    root = sources[0][0]
 
     if not media:
         print(f"No media found in '{root_folder}'")
@@ -588,10 +664,11 @@ def thumbnail_images(
     def _out_for(p: Path) -> Path:
         ext = '.mp4' if p.suffix.lower() in VIDEO_EXTS else '.jpg'
         if out_root:
-            return out_root / p.relative_to(root).with_suffix(ext)
+            src, sub = media_src[p]
+            return (out_root / sub if sub else out_root) / p.relative_to(src).with_suffix(ext)
         return p.parent / 'thumbnails' / p.with_suffix(ext).name
 
-    expected = {_out_for(p).resolve() for p in media}
+    expected = {os.path.normpath(str(_out_for(p))) for p in media}
 
     if dry_run:
         if mirror and out_root:
@@ -617,10 +694,14 @@ def thumbnail_images(
 
     # Build task list (daemon placeholder = None, filled in below)
     tasks = []
+    made = set()
     for p in media:
         out = _out_for(p)
-        out.parent.mkdir(parents=True, exist_ok=True)
-        tasks.append((p, out, size, video_size, quality, overwrite, counter, n, lock, gpu_sem, gpu_available, None))
+        if out.parent not in made:
+            out.parent.mkdir(parents=True, exist_ok=True)
+            made.add(out.parent)
+        tasks.append((p, out, size, video_size, quality, overwrite, verify, counter, n, lock,
+                      gpu_sem, gpu_available, None))
 
     # Launch ExifTool daemon — single Perl process handles ALL metadata calls
     try:
@@ -644,7 +725,8 @@ def thumbnail_images(
 
     if mirror and out_root:
         print('\nMirror mode — pruning orphan thumbnails…')
-        files_deleted, dirs_removed = _prune_orphans(out_root, expected, dry_run=False)
+        files_deleted, dirs_removed = _prune_orphans(out_root, expected, dry_run=False,
+                                                     max_delete_ratio=max_delete_ratio)
         print(f'Mirror prune ✓  deleted={files_deleted}  dirs_removed={dirs_removed}')
 
 
@@ -687,7 +769,28 @@ def main():
     p.add_argument('--allow-empty', dest='allow_empty', action='store_true', default=False,
                    help='Allow mirror pruning even when the source has no media '
                         '(otherwise aborts to avoid wiping the destination).')
+    p.add_argument('--map', action='append', default=[], metavar='SRC=SUBDIR',
+                   help='Extra source folder mirrored into <output>/SUBDIR (repeatable). '
+                        'All sources share one mirror.')
+    p.add_argument('--exclude', action='append', default=[], metavar='RELPATH',
+                   help='Skip this sub-folder of the sources (path relative to a source, '
+                        'repeatable)')
+    p.add_argument('--verify', action='store_true', default=False,
+                   help='Deep-check up-to-date thumbnails (EXIF presence, video dates) '
+                        'instead of the fast mtime comparison')
+    p.add_argument('--max-delete-ratio', type=float, default=0.25,
+                   help='Mirror safety: abort pruning if more than this fraction of the '
+                        'output files would be deleted (default 0.25)')
     args = p.parse_args()
+
+    extra = []
+    for m in args.map:
+        if '=' not in m:
+            p.error(f'--map attend SRC=SUBDIR : {m!r}')
+        src, sub = m.rsplit('=', 1)
+        if not sub.strip('/') or '..' in Path(sub).parts:
+            p.error(f'--map : sous-dossier invalide {sub!r}')
+        extra.append((src, sub.strip('/')))
 
     thumbnail_images(
         root_folder=args.input_folder,
@@ -701,6 +804,10 @@ def main():
         mirror=args.mirror,
         dry_run=args.dry_run,
         allow_empty=args.allow_empty,
+        extra_sources=extra,
+        excludes=args.exclude,
+        verify=args.verify,
+        max_delete_ratio=args.max_delete_ratio,
     )
 
 
