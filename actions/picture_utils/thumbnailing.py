@@ -29,6 +29,8 @@ Usage
   --exclude RELPATH       Skip a sub-folder of the sources (relative path, repeatable)
   --verify                Deep check of up-to-date thumbnails (EXIF / video dates)
   --max-delete-ratio R    Abort mirror pruning above this fraction of outputs (0.25)
+  --failure-cache PATH    Remember failed sources; retry only when they change
+  --video-max-seconds N   Encode only the first N seconds of each video
 
 Incremental & mirror semantics
 ------------------------------
@@ -43,6 +45,7 @@ Images are processed before videos (cheap first, slow encodes last).
 import os
 import sys
 import argparse
+import json
 from pathlib import Path
 import concurrent.futures
 import multiprocessing
@@ -99,6 +102,13 @@ def get_num_cores() -> int:
 # ---------------------------------------------------------------------------
 # Supported extensions
 # ---------------------------------------------------------------------------
+
+# Cache d'échecs (--failure-cache) : {chemin source: [taille, mtime]} — un fichier en échec
+# n'est retenté que s'il a changé. None = désactivé.
+_FAIL_CACHE: dict | None = None
+_FAIL_LOCK = threading.Lock()
+# --video-max-seconds : n'encoder que le début des vidéos longues (None = entière).
+_VIDEO_MAX_SECONDS: int | None = None
 
 VIDEO_EXTS = frozenset({'.mp4', '.avi', '.mov', '.mkv', '.wmv', '.flv', '.webm'})
 RAW_EXTS   = frozenset({'.arw', '.cr2', '.cr3', '.dng', '.nef', '.orf', '.pef', '.rw2', '.raw'})
@@ -383,6 +393,22 @@ def create_thumbnail(
                 pass
 
 
+def _color_fix_bsf(vid: Path) -> str | None:
+    """Bitstream filter réécrivant les infos couleur en BT.709 (h264/hevc), sinon None."""
+    try:
+        codec = subprocess.run(
+            ['ffprobe', '-v', 'error', '-select_streams', 'v:0',
+             '-show_entries', 'stream=codec_name', '-of', 'csv=p=0', str(vid)],
+            capture_output=True, text=True, timeout=30,
+        ).stdout.strip().split(',')[0]   # side data → « h264, »
+    except Exception:
+        return None
+    if codec in ('h264', 'hevc'):
+        return (f'{codec}_metadata=matrix_coefficients=1:'
+                'colour_primaries=1:transfer_characteristics=1')
+    return None
+
+
 def create_compressed_video(
     vid: Path,
     out: Path,
@@ -397,14 +423,18 @@ def create_compressed_video(
         f'scale={vw}:{vh}:force_original_aspect_ratio=decrease,'
         'scale=trunc(iw/2)*2:trunc(ih/2)*2'
     )
-    base_cmd = [
-        'ffmpeg', '-hide_banner', '-loglevel', 'error',
-        '-i', str(vid),
-        '-map_metadata', '0',
-        '-movflags', '+faststart',   # web-optimised container layout
-        '-vf', vf,
-        '-y',
-    ]
+    def _cmd(pre: list) -> list:
+        return [
+            'ffmpeg', '-hide_banner', '-loglevel', 'error',
+            *pre,
+            '-i', str(vid),
+            '-map_metadata', '0',
+            '-movflags', '+faststart',   # web-optimised container layout
+            '-vf', vf,
+            *(['-t', str(_VIDEO_MAX_SECONDS)] if _VIDEO_MAX_SECONDS else []),
+            '-y',
+        ]
+    base_cmd = _cmd([])
     gpu_enc = ['-c:v', 'h264_nvenc', '-preset', 'p2', '-cq', '32',
                '-c:a', 'aac', '-b:a', '64k']
     cpu_enc = ['-c:v', 'libx264', '-preset', 'fast', '-crf', '28',
@@ -430,6 +460,16 @@ def create_compressed_video(
             capture_output=True, text=True, timeout=600,
         )
         if r.returncode != 0:
+            # Vidéos (WhatsApp…) déclarant colour_space/primaries/transfer = « reserved » :
+            # le filtre scale refuse (Invalid color space, pas toujours visible en -loglevel
+            # error) : on réécrit le VUI en BT.709 avant décodage et on retente.
+            bsf = _color_fix_bsf(vid)
+            if bsf:
+                r = subprocess.run(
+                    _cmd(['-bsf:v', bsf]) + cpu_enc + [str(out)],
+                    capture_output=True, text=True, timeout=600,
+                )
+        if r.returncode != 0:
             print(f'✗ ffmpeg failed for {vid.name}: {r.stderr[-300:]}')
             return False
         return True
@@ -445,7 +485,7 @@ def create_compressed_video(
 # Per-file worker (runs inside ThreadPoolExecutor)
 # ---------------------------------------------------------------------------
 
-def _process_one(task: tuple) -> str:
+def _process_one_impl(task: tuple) -> str:
     (img_path, out_path, size, video_size, quality, overwrite, verify,
      counter, total, lock, gpu_sem, gpu_available, etd) = task
 
@@ -501,6 +541,36 @@ def _process_one(task: tuple) -> str:
     except Exception as e:
         print(f'✗ Unexpected error on {img_path.name}: {e}')
         return 'error'
+
+
+def _file_sig(p: Path) -> list | None:
+    try:
+        st = p.stat()
+        return [st.st_size, int(st.st_mtime)]
+    except OSError:
+        return None
+
+
+def _process_one(task: tuple) -> str:
+    """Wrapper : saute les fichiers déjà en échec et inchangés (--failure-cache)."""
+    img_path, counter, lock = task[0], task[7], task[9]
+    key = str(img_path)
+    if _FAIL_CACHE is not None and key in _FAIL_CACHE:
+        if _FAIL_CACHE[key] == _file_sig(img_path):
+            with lock:
+                counter[0] += 1
+            return 'known_error'
+    r = _process_one_impl(task)
+    if _FAIL_CACHE is not None:
+        if r == 'error':
+            sig = _file_sig(img_path)
+            if sig:
+                with _FAIL_LOCK:
+                    _FAIL_CACHE[key] = sig
+        elif key in _FAIL_CACHE:
+            with _FAIL_LOCK:
+                _FAIL_CACHE.pop(key, None)
+    return r
 
 
 # ---------------------------------------------------------------------------
@@ -606,6 +676,8 @@ def thumbnail_images(
     excludes=(),
     verify=False,
     max_delete_ratio=0.25,
+    failure_cache=None,
+    video_max_seconds=None,
 ):
     """root_folder → output_folder ; extra_sources = [(src, subdir)] mirrored into
     output_folder/subdir. All sources share ONE mirror (one expected set)."""
@@ -689,6 +761,17 @@ def thumbnail_images(
     if gpu_available:
         print(f'GPU (NVENC) available — videos will use hardware encoding.')
 
+    global _FAIL_CACHE, _VIDEO_MAX_SECONDS
+    _VIDEO_MAX_SECONDS = video_max_seconds
+    fail_path = Path(failure_cache) if failure_cache else None
+    if fail_path:
+        try:
+            _FAIL_CACHE = json.loads(fail_path.read_text()) if fail_path.exists() else {}
+        except (OSError, ValueError) as e:
+            print(f'Warning: failure cache unreadable ({e}) — starting empty.')
+            _FAIL_CACHE = {}
+        print(f'Failure cache: {len(_FAIL_CACHE)} known failures ({fail_path}).')
+
     counter = [0]
     lock = threading.Lock()
 
@@ -721,7 +804,21 @@ def thumbnail_images(
     fixed_n = results.count('fixed')
     skip_n  = results.count('skipped')
     err_n   = results.count('error')
-    print(f'\nDone ✓  generated={ok_n}  fixed={fixed_n}  skipped={skip_n}  errors={err_n}')
+    known_n = results.count('known_error')
+    print(f'\nDone ✓  generated={ok_n}  fixed={fixed_n}  skipped={skip_n}  errors={err_n}'
+          + (f'  known_errors_skipped={known_n}' if fail_path else ''))
+
+    if fail_path and _FAIL_CACHE is not None:
+        alive = {str(p) for p in media}
+        keep = {k: v for k, v in _FAIL_CACHE.items() if k in alive}
+        try:
+            fail_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = fail_path.with_suffix('.tmp')
+            tmp.write_text(json.dumps(keep, indent=0, sort_keys=True))
+            os.replace(tmp, fail_path)
+            print(f'Failure cache saved: {len(keep)} entries.')
+        except OSError as e:
+            print(f'Warning: could not save failure cache ({e}).')
 
     if mirror and out_root:
         print('\nMirror mode — pruning orphan thumbnails…')
@@ -781,6 +878,11 @@ def main():
     p.add_argument('--max-delete-ratio', type=float, default=0.25,
                    help='Mirror safety: abort pruning if more than this fraction of the '
                         'output files would be deleted (default 0.25)')
+    p.add_argument('--failure-cache', metavar='PATH', default=None,
+                   help='JSON file remembering failed sources (size+mtime): they are '
+                        'retried only once changed (default: disabled)')
+    p.add_argument('--video-max-seconds', type=int, default=None, metavar='N',
+                   help='Encode only the first N seconds of each video (default: whole)')
     args = p.parse_args()
 
     extra = []
@@ -808,6 +910,8 @@ def main():
         excludes=args.exclude,
         verify=args.verify,
         max_delete_ratio=args.max_delete_ratio,
+        failure_cache=args.failure_cache,
+        video_max_seconds=args.video_max_seconds,
     )
 
 
