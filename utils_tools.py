@@ -43,6 +43,7 @@ _DEV_UTILS   = os.path.join(_ACTIONS, 'dev_utils')
 # Moteur de capture audio multi-sources (actions/audio_utils/recorder.py).
 sys.path.insert(0, _AUDIO_UTILS)
 import recorder  # noqa: E402
+import nextcloud_upload  # noqa: E402
 from whisper_common import recommended_model  # noqa: E402  (modèle conseillé machine)
 
 # ---------------------------------------------------------------------------
@@ -1218,6 +1219,32 @@ def _ensure_capture_exe(backend: str) -> bool:
     return idx == 1
 
 
+def _offer_upload(out_path: str) -> None:
+    """Fin d'enregistrement : upload direct (audio + sidecar) vers un dossier Nextcloud
+    (ex. dossier de transcription surveillé). Config .env : NEXTCLOUD_* + RECORD_UPLOAD*."""
+    m = nextcloud_upload.mode()
+    if m == 'off':
+        return
+    tg = nextcloud_upload.targets()
+    if m == 'auto':
+        idx = 0
+    else:
+        items = [(f'Envoyer → {label}', path) for label, path in tg]
+        items.append(('Ne pas envoyer', 'le fichier reste uniquement en local'))
+        idx = select_menu(items, title='Upload Nextcloud',
+                          subtitle=os.path.basename(out_path))
+        if idx is None or idx >= len(tg):
+            return
+    label, path = tg[idx]
+    print(dim(f'  Upload vers {label} ({path})…'))
+    try:
+        remote = nextcloud_upload.upload_recording(out_path, path)
+    except Exception as e:
+        print(err(f'  ✗ Upload échoué : {e}') + dim('  (fichier conservé en local)'))
+        return
+    print(ok('  ✓ Uploadé.') + f'  {dim("→")} {hi(remote)}')
+
+
 def act_record_audio(dirpath: str):
     print(f'\n  {bold("Record audio")}  {dim(dirpath)}\n')
     backend = recorder.detect_backend()
@@ -1444,6 +1471,7 @@ def act_record_audio(dirpath: str):
                          else ' · transcription vide (aucune parole détectée)')
             print(dim(f'  Durée {_fmt_dur(rec.elapsed())} · {_size(out_path)} · '
                       f'{rec.total_channels} canaux · sidecar {side}{extra}'))
+            _offer_upload(out_path)
         else:
             print(err('  ✗ Aucun fichier produit (capture/ffmpeg en échec ?).'))
 

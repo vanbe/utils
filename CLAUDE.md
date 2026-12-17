@@ -187,6 +187,15 @@ sidecar `<name>.channels.json` (map canal du FICHIER → source).
 direct (`live_transcribe.py`) ou différée (`transcribe_channels.py`). **Action de
 dossier, TUI-only.**
 
+- **Upload direct Nextcloud en fin d'enregistrement** (`nextcloud_upload.py`, stdlib
+  urllib/WebDAV) : après « ✓ Enregistré », `_offer_upload()` propose les cibles de
+  `RECORD_UPLOAD_TARGETS` (`RECORD_UPLOAD=ask|auto|off`, inactif si `NEXTCLOUD_URL/_USER/
+  _APP_PASSWORD` incomplets). Envoie **le sidecar PUIS l'audio** (un watcher déclenché par
+  l'audio trouve son `channels.json`), **jamais le `.md`/`.srt` live** (un `.md` de même nom
+  ferait sauter le fichier au traitement aval), `X-OC-Mtime` préservé, jamais d'écrasement
+  (suffixe `-2`…). Échec = message, le fichier reste en local. Test manuel :
+  `python3 actions/audio_utils/nextcloud_upload.py <audio> [/chemin/]`.
+
 - **Moteur** : `actions/audio_utils/recorder.py` — `detect_backend()`,
   `list_sources()`, `class Recorder`. Backend-aware :
   - `linux` : capture locale PulseAudio/PipeWire (`parec` pour les vumètres,
