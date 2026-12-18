@@ -26,8 +26,6 @@ import os
 import threading
 import urllib.parse
 
-from concurrent.futures import ThreadPoolExecutor
-
 import imagehash
 from flask import Flask, request, send_file, redirect, abort, jsonify
 
@@ -41,6 +39,12 @@ _HASH_CACHE = {}           # relpath -> imagehash (même algo que la détection)
 _HASHFN = {'ahash': imagehash.average_hash, 'phash': imagehash.phash,
            'dhash': imagehash.dhash, 'whash': imagehash.whash}
 CFG = {}                   # rempli dans main()
+# Une page déclenche d'un coup ~50 /sim + ~120 /thumb (HTTP/2 via le reverse
+# proxy : pas de plafond côté navigateur) et Flask ouvre un thread par requête.
+# Une photo < DRAFT_ABOVE_PIXELS est décodée en pleine résolution pour l'empreinte
+# (~70 Mo pour 16 Mpx) : sans borne, >100 décodages simultanés = plusieurs Go.
+_DECODE = threading.BoundedSemaphore(int(os.environ.get('REVIEW_DECODE_SLOTS', '2')))
+_RO = {'key': None, 'data': None}   # cache lecture seule du JSON (clé : mtime, taille)
 
 
 def _load():
@@ -48,6 +52,20 @@ def _load():
         data = json.load(f)
     # la racine peut changer quand le rapport est régénéré (image_dedup --merge)
     CFG['root'] = data.get('root', CFG.get('root', ''))
+    return data
+
+
+def _load_ro():
+    """Comme _load(), mais réutilise le dernier parsing tant que le fichier n'a pas
+    changé. Le résultat est PARTAGÉ : ne jamais le modifier (lecture seule)."""
+    st = os.stat(CFG['candidates'])
+    key = (st.st_mtime_ns, st.st_size)
+    with _LOCK:
+        if _RO['key'] == key:
+            return _RO['data']
+    data = _load()
+    with _LOCK:
+        _RO.update(key=key, data=data)
     return data
 
 
@@ -233,28 +251,36 @@ def thumb():
 
 def _render(rel, method='dhash'):
     """Ouvre l'image UNE fois : empreinte perceptuelle (sur l'image brute, comme
-    image_dedup) + vignette. Les deux sont mises en cache."""
-    with _LOCK:
-        data, h = _THUMB_CACHE.get(rel), _HASH_CACHE.get(rel)
+    image_dedup) + vignette. Les deux sont mises en cache. Nombre de décodages
+    simultanés borné par _DECODE (mémoire)."""
+    def cached():
+        with _LOCK:
+            return _THUMB_CACHE.get(rel), _HASH_CACHE.get(rel)
+
+    data, h = cached()
     if data is not None and h is not None:
         return data, h
-    try:
-        with Image.open(_abspath(rel)) as im:
-            h = perceptual_hash(im, _HASHFN.get(method, imagehash.dhash))
-        with Image.open(_abspath(rel)) as im:   # ré-ouvert : le draft a pu réduire l'image
-            im.draft('RGB', (560, 560))
-            im = ImageOps.exif_transpose(im).convert('RGB')
-            im.thumbnail((280, 280))
-            buf = io.BytesIO()
-            im.save(buf, 'JPEG', quality=80)
-            data = buf.getvalue()
-    except Exception:
-        return None, None
-    with _LOCK:
-        if len(_THUMB_CACHE) < 4000:
-            _THUMB_CACHE[rel] = data
-        if len(_HASH_CACHE) < 50000:
-            _HASH_CACHE[rel] = h
+    with _DECODE:
+        data, h = cached()   # rendu entre-temps par une autre requête (/thumb ↔ /sim)
+        if data is not None and h is not None:
+            return data, h
+        try:
+            with Image.open(_abspath(rel)) as im:
+                h = perceptual_hash(im, _HASHFN.get(method, imagehash.dhash))
+            with Image.open(_abspath(rel)) as im:   # ré-ouvert : le draft a pu réduire l'image
+                im.draft('RGB', (560, 560))
+                im = ImageOps.exif_transpose(im).convert('RGB')
+                im.thumbnail((280, 280))
+                buf = io.BytesIO()
+                im.save(buf, 'JPEG', quality=80)
+                data = buf.getvalue()
+        except Exception:
+            return None, None
+        with _LOCK:
+            if len(_THUMB_CACHE) < 4000:
+                _THUMB_CACHE[rel] = data
+            if len(_HASH_CACHE) < 50000:
+                _HASH_CACHE[rel] = h
     return data, h
 
 
@@ -273,14 +299,14 @@ def sim():
     """% de similarité de chaque image du groupe vs la référence (la plus grosse,
     pré-sélectionnée) = 1 − distance de Hamming / nb de bits de l'empreinte."""
     gid = request.args.get('id', '')
-    g = next((x for x in _load().get('groups', []) if x.get('id') == gid), None)
+    g = next((x for x in _load_ro().get('groups', []) if x.get('id') == gid), None)
     if not g:
         abort(404)
     method = g.get('method', 'dhash')
     sizes = _sizes(g['paths'])
     ref = max(g['paths'], key=lambda r: sizes.get(r, 0))
-    with ThreadPoolExecutor(max_workers=4) as ex:
-        hashes = dict(zip(g['paths'], (h for _d, h in ex.map(lambda r: _render(r, method), g['paths']))))
+    # séquentiel : le parallélisme vient déjà des requêtes concurrentes, borné par _DECODE
+    hashes = {r: _render(r, method)[1] for r in g['paths']}
     href = hashes.get(ref)
     out = {}
     for rel, h in hashes.items():
