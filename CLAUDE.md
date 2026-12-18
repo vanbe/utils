@@ -193,7 +193,13 @@ dossier, TUI-only.**
   _APP_PASSWORD` incomplets). Envoie **le sidecar PUIS l'audio** (un watcher déclenché par
   l'audio trouve son `channels.json`), **jamais le `.md`/`.srt` live** (un `.md` de même nom
   ferait sauter le fichier au traitement aval), `X-OC-Mtime` préservé, jamais d'écrasement
-  (suffixe `-2`…). Échec = message, le fichier reste en local. Test manuel :
+  (suffixe `-2`…). Échec = message, le fichier reste en local.
+  **Mode lien de partage** (prioritaire si `NEXTCLOUD_SHARE_URL=https://hôte/s/<token>`,
+  + `NEXTCLOUD_SHARE_PASSWORD` optionnel) : lien public « dépôt de fichiers », sans compte,
+  WebDAV public `/public.php/dav/files/<token>/` (Basic `anonymous:<mdp>` si mot de passe,
+  en-têtes `X-Requested-With` + `X-NC-Nickname`). Un lien de dépôt ne peut PAS lister →
+  ni `PROPFIND` ni suffixe client : c'est **Nextcloud qui renomme un doublon**. Cible unique
+  (`RECORD_UPLOAD_SHARE_LABEL`). Test manuel :
   `python3 actions/audio_utils/nextcloud_upload.py <audio> [/chemin/]`.
 
 - **Moteur** : `actions/audio_utils/recorder.py` — `detect_backend()`,
