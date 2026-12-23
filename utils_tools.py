@@ -1219,30 +1219,80 @@ def _ensure_capture_exe(backend: str) -> bool:
     return idx == 1
 
 
-def _offer_upload(out_path: str) -> None:
-    """Fin d'enregistrement : upload direct (audio + sidecar) vers un dossier Nextcloud
-    (ex. dossier de transcription surveillé). Config .env : NEXTCLOUD_* + RECORD_UPLOAD*."""
-    m = nextcloud_upload.mode()
-    if m == 'off':
-        return
-    tg = nextcloud_upload.targets()
-    if m == 'auto':
-        idx = 0
-    else:
-        items = [(f'Envoyer → {label}', path) for label, path in tg]
-        items.append(('Ne pas envoyer', 'le fichier reste uniquement en local'))
-        idx = select_menu(items, title='Upload Nextcloud',
-                          subtitle=os.path.basename(out_path))
-        if idx is None or idx >= len(tg):
-            return
-    label, path = tg[idx]
-    print(dim(f'  Upload vers {label} ({path})…'))
+def _upload_recording(out_path: str, label: str, remote_dir: str) -> bool:
+    """Upload direct (audio + sidecar) vers un dossier Nextcloud. True si réussi."""
+    print(dim(f'  Upload vers {label} ({remote_dir})…'))
     try:
-        remote = nextcloud_upload.upload_recording(out_path, path)
+        remote = nextcloud_upload.upload_recording(out_path, remote_dir)
     except Exception as e:
         print(err(f'  ✗ Upload échoué : {e}') + dim('  (fichier conservé en local)'))
-        return
+        return False
     print(ok('  ✓ Uploadé.') + f'  {dim("→")} {hi(remote)}')
+    return True
+
+
+def _transcribe_recording(out_path: str, language: str | None, aec: bool,
+                          before=None) -> bool:
+    """Transcription locale par canal de l'enregistrement qui vient de se terminer, avec
+    les réglages par défaut (modèle TRANSCRIBE_MODEL). Seule la langue est demandée, si
+    elle n'est pas déjà connue. `before` est appelé juste avant le lancement (libère la
+    VRAM du live). True si réussi."""
+    if language is None:
+        l_idx = select_menu([
+            ('FR — Français', 'default'),
+            ('EN — English', ''),
+            ('Auto', 'détection automatique'),
+        ], title='Langue')
+        if l_idx is None:
+            return False
+        language = ['fr', 'en', 'auto'][l_idx]
+    if before is not None:
+        before()
+    args = [out_path, '--language', language, '--model', recommended_model('transcribe')]
+    if aec:
+        args.append('--aec')
+    print()
+    try:
+        rc = _py(os.path.join(_AUDIO_UTILS, 'transcribe_channels.py'), *args)
+    except KeyboardInterrupt:       # Ctrl-C : abandonne la transcription, pas la session
+        print(warn('\n  Transcription interrompue') + dim('  (enregistrement conservé)'))
+        return False
+    _show_result(rc, os.path.splitext(out_path)[0] + '.md')
+    return rc == 0
+
+
+def _after_recording(out_path: str, live_language: str | None = None,
+                     has_live: bool = False, aec: bool = False, before_transcribe=None):
+    """Fin d'enregistrement : transcrire en local et/ou envoyer vers Nextcloud. Le menu
+    revient tant qu'il reste une action, pour pouvoir faire les deux ; une action échouée
+    reste proposée. Upload configuré dans .env : NEXTCLOUD_* + RECORD_UPLOAD*."""
+    mode = nextcloud_upload.mode()
+    targets = nextcloud_upload.targets() if mode != 'off' else []
+    if mode == 'auto' and _upload_recording(out_path, *targets[0]):
+        targets = []
+
+    transcribe = (('Retranscrire localement', 'modèle qualité · remplace le transcript live')
+                  if has_live else
+                  ('Transcrire localement', 'Whisper par canal (Moi / Système) → .srt + .md'))
+    can_transcribe, done = True, False
+    while can_transcribe or targets:
+        choices = [((f'Envoyer → {label}', path), (label, path)) for label, path in targets]
+        if can_transcribe:
+            choices.append((transcribe, 'transcribe'))
+        # Après une première action, « Continuer » passe en tête : Entrée suffit.
+        choices.insert(0 if done else len(choices),
+                       (('Continuer', '') if done else
+                        ('Ne rien faire', 'le fichier reste uniquement en local'), None))
+        idx = select_menu([item for item, _ in choices], title="Que faire de l'enregistrement ?",
+                          subtitle=os.path.basename(out_path))
+        action = choices[idx][1] if idx is not None else None
+        if action is None:
+            return
+        if action == 'transcribe':
+            if _transcribe_recording(out_path, live_language, aec, before_transcribe):
+                can_transcribe, done = False, True
+        elif _upload_recording(out_path, *action):
+            targets, done = [], True
 
 
 def act_record_audio(dirpath: str):
@@ -1367,6 +1417,20 @@ def act_record_audio(dirpath: str):
     # le casser, sinon le GC ne peut pas libérer le modèle).
     transcriber = None
     rec = None
+
+    def _release_live_model():
+        """Lâche le modèle live et rend sa VRAM. Aussi appelé avant une transcription
+        différée : deux modèles à la fois → OOM et repli silencieux sur un plus petit."""
+        nonlocal transcriber, rec
+        if not want_trans:
+            return
+        if rec is not None:
+            rec.on_pcm = None             # casse rec → transcriber → modèle
+        transcriber = None
+        rec = None
+        if live_transcribe.unload_models():
+            print(dim('  Modèle Whisper déchargé · VRAM libérée.'))
+
     try:
       while True:
         default_base = recorder.default_basename()
@@ -1471,14 +1535,17 @@ def act_record_audio(dirpath: str):
                          else ' · transcription vide (aucune parole détectée)')
             print(dim(f'  Durée {_fmt_dur(rec.elapsed())} · {_size(out_path)} · '
                       f'{rec.total_channels} canaux · sidecar {side}{extra}'))
-            _offer_upload(out_path)
+            _after_recording(out_path,
+                             live_language=language if want_trans else None,
+                             has_live=bool(transcriber and n), aec=want_aec,
+                             before_transcribe=_release_live_model)
         else:
             print(err('  ✗ Aucun fichier produit (capture/ffmpeg en échec ?).'))
 
         # Enchaîner une nouvelle session garde le modèle en mémoire (reprise
         # instantanée) ; Terminer (ou Esc) rend la main ET libère la VRAM.
         nxt = select_menu([
-            ('Nouvelle session', 'réenregistre tout de suite · modèle gardé en mémoire'),
+            ('Nouvelle session', 'réenregistre tout de suite'),
             ('Terminer',         'retour au navigateur · libère la VRAM (modèle déchargé)'),
         ], title='Session terminée')
         if nxt != 0:
@@ -1487,13 +1554,7 @@ def act_record_audio(dirpath: str):
         # Sortie de la fonctionnalité d'enregistrement → on décharge le modèle
         # Whisper pour rendre la VRAM (sinon il reste chargé pour rien). Le cache
         # n'accélère que l'enchaînement « Nouvelle session » à l'intérieur.
-        if want_trans:
-            if rec is not None:
-                rec.on_pcm = None         # casse rec → transcriber → modèle
-            transcriber = None
-            rec = None
-            if live_transcribe.unload_models():
-                print(dim('  Modèle Whisper déchargé · VRAM libérée.'))
+        _release_live_model()
 
 
 def act_compress_audio(path: str):

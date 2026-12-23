@@ -187,8 +187,15 @@ sidecar `<name>.channels.json` (map canal du FICHIER → source).
 direct (`live_transcribe.py`) ou différée (`transcribe_channels.py`). **Action de
 dossier, TUI-only.**
 
+- **Menu de fin d'enregistrement** (`_after_recording`) : après « ✓ Enregistré », propose
+  l'upload Nextcloud (si configuré) ET « Transcrire localement » (`transcribe_channels.py`,
+  modèle `TRANSCRIBE_MODEL`, seule la langue est demandée ; langue/AEC repris du live s'il y
+  en a eu un, dont le `.srt`/`.md` est alors remplacé). Le menu revient tant qu'il reste une
+  action → on peut faire les deux ; un échec reste proposé. Le modèle live est **déchargé
+  avant** (`_release_live_model`), sinon deux modèles en VRAM → OOM → repli silencieux sur un
+  plus petit ; la session suivante le recharge. Réglages fins : action *Transcribe*.
 - **Upload direct Nextcloud en fin d'enregistrement** (`nextcloud_upload.py`, stdlib
-  urllib/WebDAV) : après « ✓ Enregistré », `_offer_upload()` propose les cibles de
+  urllib/WebDAV) : après « ✓ Enregistré », `_after_recording()` propose les cibles de
   `RECORD_UPLOAD_TARGETS` (`RECORD_UPLOAD=ask|auto|off`, inactif si `NEXTCLOUD_URL/_USER/
   _APP_PASSWORD` incomplets). Envoie **le sidecar PUIS l'audio** (un watcher déclenché par
   l'audio trouve son `channels.json`), **jamais le `.md`/`.srt` live** (un `.md` de même nom
