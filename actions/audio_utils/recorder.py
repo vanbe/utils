@@ -471,10 +471,13 @@ class Recorder:
         return ';'.join(parts)
 
     def _encoder_args(self) -> list[str]:
+        # Étiquette globale (et non de flux) : la seule que FLAC et Ogg gardent tous les deux.
+        from whisper_common import CHANNELS_TAG, channels_tag      # léger (pas de torch)
+        tag = ['-metadata', f"{CHANNELS_TAG}={channels_tag(self.file_channel_map()['sources'])}"]
         if self.codec != 'opus':
-            return ['-c:a', 'flac']
+            return ['-c:a', 'flac', *tag]
         return ['-c:a', 'libopus', '-b:a', f'{opus_kbps_per_channel() * self.file_channels}k',
-                '-application', 'voip', '-mapping_family', '255']
+                '-application', 'voip', '-mapping_family', '255', *tag]
 
     def _write_sidecar(self):
         side = os.path.splitext(self.out_path)[0] + '.channels.json'

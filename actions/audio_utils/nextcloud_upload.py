@@ -1,11 +1,11 @@
 """
 Upload direct d'un enregistrement vers Nextcloud (WebDAV) — fin de « Record audio ».
 
-Dépose `<base>.channels.json` PUIS `<base>.<ext>` dans un dossier Nextcloud (ex. le dossier
-surveillé par une chaîne de transcription). Ordre volontaire : un watcher qui réagit à
-l'arrivée de l'audio trouve son sidecar déjà présent (attribution Moi/Système exacte).
-Seuls l'audio et son sidecar partent : un `.md` de même nom ferait croire au traitement
-aval que le fichier est déjà transcrit.
+Dépose `<base>.<ext>` dans un dossier Nextcloud (ex. le dossier surveillé par une chaîne de
+transcription). Le fichier porte lui-même le rôle de ses canaux (étiquette ATELIER_CHANNELS).
+Un enregistrement plus ancien, sans étiquette, est précédé de son `<base>.channels.json` : un
+watcher qui réagit à l'arrivée de l'audio le trouve déjà présent. Rien d'autre ne part : un
+`.md` de même nom ferait croire au traitement aval que le fichier est déjà transcrit.
 
 Stdlib uniquement (urllib) : pas de dépendance ajoutée. Upload en flux (pas de chargement
 en mémoire), date de modification préservée (`X-OC-Mtime`), jamais d'écrasement (suffixe
@@ -35,7 +35,7 @@ import urllib.error
 import urllib.request
 from urllib.parse import quote, urlsplit
 
-from whisper_common import _env_or_dotenv
+from whisper_common import _env_or_dotenv, sources_from_tag
 
 _TIMEOUT = 60
 
@@ -142,7 +142,8 @@ class _Dav:
 
 
 def upload_recording(audio_path: str, remote_dir: str) -> str:
-    """Envoie sidecar puis audio dans `remote_dir`. Renvoie le chemin distant de l'audio.
+    """Envoie l'audio (précédé de son sidecar s'il n'est pas étiqueté) dans `remote_dir`.
+    Renvoie le chemin distant de l'audio.
     Lève RuntimeError (message lisible) en cas d'échec."""
     dav = _Dav()
     try:
@@ -151,7 +152,7 @@ def upload_recording(audio_path: str, remote_dir: str) -> str:
             # lui-même un doublon au lieu d'écraser.
             stem, ext = os.path.splitext(os.path.basename(audio_path))
             side_local = os.path.splitext(audio_path)[0] + '.channels.json'
-            if os.path.exists(side_local):
+            if os.path.exists(side_local) and not sources_from_tag(audio_path)[0]:
                 dav.put(side_local, remote_dir + stem + '.channels.json')
             dav.put(audio_path, remote_dir + stem + ext)
             return '(lien de partage) ' + stem + ext
@@ -166,7 +167,7 @@ def upload_recording(audio_path: str, remote_dir: str) -> str:
             n += 1
             base = f'{stem}-{n}'
 
-        if os.path.exists(side_local):
+        if os.path.exists(side_local) and not sources_from_tag(audio_path)[0]:
             dav.put(side_local, remote_dir + base + '.channels.json')
         dav.put(audio_path, remote_dir + base + ext)
         return remote_dir + base + ext

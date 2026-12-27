@@ -49,7 +49,7 @@ import meeting_audio as ma                                        # noqa: E402
 import meeting_llm as ml                                          # noqa: E402
 import lecture_llm as la                                          # noqa: E402
 from whisper_common import (_env_or_dotenv, channel_labels, is_hallucination,  # noqa: E402
-                            is_echo_duplicate, _norm_phrase, write_srt, write_md)
+                            is_echo_duplicate, _norm_phrase, sources_from_tag, write_srt, write_md)
 
 ASR_CHUNK_SPEECH_S = 600          # tranche de parole par requête (langue détectée par tranche)
 DIARIZE_MAX_SPEECH_S = 10_000     # limite OVH 3 h/requête (marge) ; au-delà, découpe
@@ -138,6 +138,10 @@ def _sources(path: str, info: dict) -> tuple[list, str]:
             log('channels.json incohérent avec le fichier → traité comme audio simple')
         except (OSError, ValueError, KeyError) as e:
             log(f'channels.json illisible ({e}) → traité comme audio simple')
+    srcs, total = sources_from_tag(path)          # sans sidecar : ce que le fichier dit de lui-même
+    if srcs and total == info['channels']:
+        return ([{'index': s['index'], 'kind': s['kind'], 'label': s['name'],
+                  'channels': (s['channel_start'], s['channel_end'])} for s in srcs], 'multichannel')
     return [{'index': 0, 'kind': 'mixed', 'label': '', 'channels': None}], 'single'
 
 

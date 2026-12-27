@@ -10,7 +10,9 @@ Volontairement SANS import lourd au niveau module (torch / faster_whisper sont
 importés paresseusement dans les fonctions) pour que l'import reste gratuit.
 """
 
+import json
 import os
+import subprocess
 
 # Noms conviviaux → ids faster-whisper. large-v3 = meilleure qualité ;
 # turbo = large-v3-turbo (plus rapide, qualité quasi identique).
@@ -157,6 +159,42 @@ def channel_labels(sources: list) -> dict:
             n_out += 1
             labels[s['index']] = 'Système' if n_out == 1 else f'Système {n_out}'
     return labels
+
+
+CHANNELS_TAG = 'ATELIER_CHANNELS'     # étiquette du fichier audio : « micro:Moi;sortie:Système », un nom par canal
+
+
+def channels_tag(sources: list) -> str:
+    """Rôle de chaque canal du fichier, à écrire dans le fichier lui-même (cf. channel_map)."""
+    labels, out = channel_labels(sources), []
+    for s in sorted(sources, key=lambda s: s['channel_start']):
+        role = 'micro' if s['kind'] == 'input' else 'sortie'
+        out += [f"{role}:{labels[s['index']]}"] * (int(s['channel_end']) - int(s['channel_start']))
+    return ';'.join(out)
+
+
+def sources_from_tag(path: str) -> tuple[list, int]:
+    """(sources, nombre de canaux annoncés) d'après l'étiquette du fichier ; ([], 0) si absente ou illisible."""
+    try:
+        info = json.loads(subprocess.run(
+            ['ffprobe', '-v', 'error', '-of', 'json', '-show_entries', 'format_tags:stream_tags', path],
+            capture_output=True, text=True, check=True, stdin=subprocess.DEVNULL).stdout)
+    except (OSError, ValueError, subprocess.CalledProcessError):
+        return [], 0
+    tags = [info.get('format', {}).get('tags') or {}] + [s.get('tags') or {} for s in info.get('streams', [])]
+    text = next((v for t in tags for k, v in t.items() if k.upper() == CHANNELS_TAG), '')
+    parts = text.split(';') if text else []
+    out = []
+    for i, p in enumerate(parts):
+        role, _, name = p.partition(':')
+        if role not in ('micro', 'sortie') or not name:
+            return [], 0
+        if out and out[-1]['name'] == name:
+            out[-1]['channel_end'] = i + 1
+        else:
+            out.append({'index': len(out), 'kind': 'input' if role == 'micro' else 'output', 'name': name,
+                        'channel_start': i, 'channel_end': i + 1})
+    return out, len(parts)
 
 
 def format_srt_time(seconds: float) -> str:
