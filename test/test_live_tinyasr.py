@@ -121,6 +121,27 @@ class LiveTinyasr(unittest.TestCase):
                 self.assertIn('fr0.', f.read())
             t.finalize()
 
+    def test_md_porte_heures_langue_et_voix(self):
+        class Lid:
+            def detect(self, x, langs):
+                return 'en', 0.99
+        t = self.make(('output',), lang='auto', lid=Lid())
+        self.feed(t, 8, 1)
+        t.finalize()
+        with open(t.md_path, encoding='utf-8') as f:
+            md = f.read()
+        head = md.split('\n')[2]
+        self.assertRegex(head, r'^<!-- moteur=tinyasr date=\d{4}-\S+ langue=auto etat=termine langues=(fr,en|en,fr) voix=Système -->$')
+        self.assertRegex(md, r'<!-- debut=0:00:00 fin=0:00:0\d langue=fr voix=Système -->\n\*\*Système\*\*: fr0\.')
+        self.assertRegex(md, r'<!-- debut=0:00:0\d fin=0:00:0\d langue=en voix=Système -->\n\*\*Système\*\*: en')
+
+    def test_md_sans_meta_ne_change_pas(self):
+        from whisper_common import write_md
+        path = os.path.join(self.dir.name, 'b.md')
+        write_md(path, [{'start': 0, 'end': 90, 'label': 'A', 'text': 'un'}, {'start': 90, 'end': 200, 'label': 'A', 'text': 'deux'}])
+        with open(path, encoding='utf-8') as f:
+            self.assertEqual(f.read(), '# Transcription\n\n**A**: un deux\n')
+
     def test_langue_sans_modele(self):
         with self.assertRaises(RuntimeError):
             self.make(lang='nl')

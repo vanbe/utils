@@ -406,7 +406,7 @@ class TinyLiveTranscriber(LiveTranscriber):
             spk = self._diarizer.assign(self._chan[idx].ring.slice(int(start * _SR), int(end * _SR)))
             if spk >= 0:
                 label = f"{self.labels.get(idx, 'Système')} · P{spk + 1}"
-        self._emit(idx, start, end, text, False, label=label)
+        self._emit(idx, start, end, text, False, label=label, lang=self._chan[idx].lang)
 
     # -- arrêt ---------------------------------------------------------------
 

@@ -145,7 +145,7 @@ class LiveTranscriber:
         self.labels = channel_labels(self.sources)
         self.on_segment = on_segment
         self.srt_path = srt_path
-        self.md_path = os.path.splitext(srt_path)[0] + '.md'   # version sans timings
+        self.md_path = os.path.splitext(srt_path)[0] + '.md'   # lisible ; heures, langue et voix en commentaires
         self.language = (None if (language or '').lower() in ('auto', '')
                          else language)
 
@@ -230,6 +230,7 @@ class LiveTranscriber:
         self._save_lock = threading.Lock()   # .md au fil de l'eau (cf. _save_live)
         self._save_timer = None
         self._saved_at = 0.0
+        self._started_at = time.localtime()
         self._finalized = False
         self._model = None
         self.model_loaded_from_cache = False
@@ -431,7 +432,7 @@ class LiveTranscriber:
     def _kind(self, idx: int) -> str:
         return next((s['kind'] for s in self.sources if s['index'] == idx), 'input')
 
-    def _emit(self, idx, start, end, text, interim, label=None):
+    def _emit(self, idx, start, end, text, interim, label=None, lang=None):
         if label is None:
             label = self.labels.get(idx, '?')
         # Dé-doublonnage d'écho (segments FINAUX seulement) : une phrase courte
@@ -447,7 +448,7 @@ class LiveTranscriber:
         rec = {
             'source_idx': idx, 'label': label,
             'kind': self._kind(idx), 'start': start, 'end': end,
-            'text': text, 'interim': interim,
+            'text': text, 'interim': interim, 'lang': lang or self.language,
         }
         if not interim:
             with self._seg_lock:
@@ -538,6 +539,12 @@ class LiveTranscriber:
 
     # -- .md au fil de l'eau -------------------------------------------------
 
+    def _meta(self, live: bool = False) -> dict:
+        """En-tête du .md. `langue` : demandée (« auto » = détectée) ; `langues` : entendues."""
+        return {'moteur': getattr(self, 'engine', None) or f'whisper-{self.model_name}',
+                'date': time.strftime('%Y-%m-%dT%H:%M:%S%z', self._started_at),
+                'langue': self.language or 'auto', 'etat': 'en_cours' if live else 'termine'}
+
     def _save_live(self):
         """Tient le .md à jour PENDANT l'enregistrement (≤ 1 écriture / _LIVE_SAVE_S) :
         lisible par un éditeur ou une IA sans attendre la fin, et rien n'est perdu
@@ -557,7 +564,7 @@ class LiveTranscriber:
                 return
             self._saved_at = time.monotonic()
             try:
-                write_md(self.md_path, self.segments_snapshot())
+                write_md(self.md_path, self.segments_snapshot(), meta=self._meta(live=True))
             except OSError:          # fichier verrouillé (synchro) → prochaine fois
                 pass
 
@@ -582,7 +589,7 @@ class LiveTranscriber:
         self._write_outputs()
 
     def _write_outputs(self):
-        """Écrit le .srt (avec timings) ET le .md (sans timings) — les deux par défaut."""
+        """Écrit le .srt (avec timings) ET le .md (heures en commentaires) — les deux par défaut."""
         with self._save_lock:                # plus aucune écriture live après celle-ci
             self._finalized = True
             if self._save_timer is not None:
@@ -592,7 +599,7 @@ class LiveTranscriber:
             return
         try:
             write_srt(self.srt_path, segs)
-            write_md(self.md_path, segs)
+            write_md(self.md_path, segs, meta=self._meta())
         except OSError:
             pass
 

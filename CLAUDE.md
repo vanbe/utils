@@ -293,6 +293,12 @@ transcription ne bloque JAMAIS l'enregistrement. Moteur, écho et intervenants :
     4,1 %) ; phrases lues FR 7,7 % (4,8 %), EN 9,1 % (3,9 %) ; live ≈ différé. ⚠ **Micro
     LOINTAIN (salle, cours)** : écart de 36–41 % avec Whisper large-v3, un quart des mots
     absents, et remonter le volume n'y change rien → retranscrire en différé.
+  - **`.md` live commenté** (`write_md(meta=…)`, live seulement) : un commentaire HTML d'en-tête
+    (`moteur date langue etat langues voix`) puis un par bloc (`debut fin langue voix`), invisibles
+    à l'affichage ; bloc coupé au changement de voix ou de langue, et toutes les 60 s. `langue=auto`
+    = détectée, sinon choisie au menu. Sans `meta` (différé, meeting_report), sortie inchangée.
+  - **Voix** : tinyasr ne les distingue pas. « Moi » / « Système » viennent des canaux ; les
+    personnes du canal Système (P1, P2…), de `diarize_online.py` (Réglages…, pyannote + torch).
   - Tests : `python3 test/test_live_tinyasr.py` (faux moteur, ni modèle ni micro).
 
 Ce qui suit décrit la base commune et le moteur **Whisper**.

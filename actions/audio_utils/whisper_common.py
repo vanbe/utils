@@ -12,6 +12,7 @@ importés paresseusement dans les fonctions) pour que l'import reste gratuit.
 
 import json
 import os
+import re
 import subprocess
 
 # Noms conviviaux → ids faster-whisper. large-v3 = meilleure qualité ;
@@ -284,8 +285,25 @@ def write_srt(path: str, segments: list):
                     f'{format_srt_time(r["end"])}\n{text}\n\n')
 
 
-def write_md(path: str, segments: list, title: str = 'Transcription'):
-    """Markdown SANS timings : blocs `**Label**: …`, fusion des labels consécutifs."""
+def _clock(seconds: float) -> str:
+    s = max(0, int(seconds))
+    return f'{s // 3600}:{s // 60 % 60:02}:{s % 60:02}'
+
+
+def _comment(**fields) -> str:
+    """Commentaire HTML `<!-- clé=valeur … -->` : invisible une fois le Markdown affiché, lisible par
+    un script ou une IA. « -- » y est interdit par HTML ; une valeur ne contient donc jamais deux tirets."""
+    body = ' '.join(f'{k}={re.sub("-{2,}", "-", str(v)).replace(" ", "_")}' for k, v in fields.items() if v not in (None, ''))
+    return f'<!-- {body} -->'
+
+
+_BLOCK_S = 60.0         # avec `meta`, une longue prise de parole est redatée au moins toutes les N s
+
+
+def write_md(path: str, segments: list, title: str = 'Transcription', meta: dict | None = None):
+    """Markdown : blocs `**Label**: …`, fusion des labels consécutifs. Sans `meta`, aucun timing.
+    Avec `meta` (transcription live) : un commentaire d'en-tête (moteur, date…), puis un par bloc
+    (début, fin, langue, voix) ; un changement de langue commence un nouveau bloc."""
     segs = sorted(segments, key=lambda r: r['start'])
     groups, cur = [], None
     for r in segs:
@@ -293,15 +311,28 @@ def write_md(path: str, segments: list, title: str = 'Transcription'):
         txt = r['text'].strip()
         if not txt:
             continue
-        if cur and cur['label'] == lab:
+        lang = r.get('lang') if meta is not None else None
+        if (cur and cur['label'] == lab and cur['lang'] == lang
+                and (meta is None or r['end'] - cur['start'] <= _BLOCK_S)):
             cur['text'].append(txt)
+            cur['end'] = max(cur['end'], r['end'])
         else:
             if cur:
                 groups.append(cur)
-            cur = {'label': lab, 'text': [txt]}
+            cur = {'label': lab, 'text': [txt], 'lang': lang, 'start': r['start'], 'end': r['end']}
     if cur:
         groups.append(cur)
     lines = [(f'**{g["label"]}**: ' if g['label'] else '') + ' '.join(g['text'])
              for g in groups]
+    head = ''
+    if meta is not None:
+        lines = [_comment(debut=_clock(g['start']), fin=_clock(g['end']), langue=g['lang'], voix=g['label']) + '\n' + line
+                 for g, line in zip(groups, lines)]
+        langs = {}
+        for r in segs:
+            if r.get('lang'):
+                langs[r['lang']] = langs.get(r['lang'], 0.0) + r['end'] - r['start']
+        head = _comment(**meta, langues=','.join(sorted(langs, key=langs.get, reverse=True)),
+                        voix=','.join(dict.fromkeys(g['label'].replace(',', ' ') for g in groups if g['label']))) + '\n\n'
     with open(path, 'w', encoding='utf-8') as f:
-        f.write(f'# {title}\n\n' + '\n\n'.join(lines) + ('\n' if lines else ''))
+        f.write(f'# {title}\n\n' + head + '\n\n'.join(lines) + ('\n' if lines else ''))
