@@ -206,9 +206,12 @@ def _compute_defaults(h: HardwareProfile) -> dict[str, tuple[str, str]]:
         live_model, transcribe_model, device, compute = 'base', 'small', 'cpu', 'int8'
     live_threads = max(1, cores - 1)   # laisse 1 cœur à l'hôte (réactivité)
 
+    d['LIVE_TRANSCRIBE']        = ('1', 'transcription live proposée d’office dans « Record audio » (0 = non)')
+    d['LIVE_TRANSCRIBE_ENGINE'] = ('tinyasr', 'tinyasr (CPU, flux continu) | whisper')
+    d['LIVE_TRANSCRIBE_LANGS']  = ('fr,en', 'langues écoutées en « auto » (tinyasr : fr de en es it pt nl)')
     d['LIVE_TRANSCRIBE_MODEL'] = (
         live_model,
-        f'Modèle Whisper RECOMMANDÉ pour le LIVE (temps réel)  '
+        f'Modèle du LIVE si LIVE_TRANSCRIBE_ENGINE=whisper  '
         f'({h.gpu_name or "CPU"}, {vram} MB VRAM — un seul modèle partagé)'
     )
     d['TRANSCRIBE_MODEL'] = (

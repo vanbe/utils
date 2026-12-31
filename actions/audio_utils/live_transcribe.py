@@ -18,6 +18,7 @@ faster_whisper sont importés paresseusement (lourds, GPU laptop uniquement).
 
 import os
 import queue
+import sys
 import threading
 import time
 
@@ -45,6 +46,7 @@ _SILENCE_HANG_S = 0.6       # silence avant de clore un énoncé
 _MAX_UTTER_S    = 15.0      # longueur max d'un énoncé (flux continu type musique)
 _MIN_UTTER_S    = 0.4       # ignore les micro-bruits plus courts
 _RMS_THRESH     = 0.012     # seuil d'énergie voix/silence (0..1)
+_LIVE_SAVE_S    = 3.0       # le .md est réécrit au plus toutes les N s pendant l'enregistrement
 
 
 def _env(name: str, default: str = '') -> str:
@@ -70,6 +72,9 @@ def unload_models() -> bool:
         had = _diar.unload_models() or had     # modèle d'embedding de diarisation
     except Exception:
         pass
+    tiny = sys.modules.get('live_tinyasr')     # seulement s'il a servi
+    if tiny is not None:
+        had = tiny.unload_models() or had
     import gc
     gc.collect()
     try:
@@ -128,6 +133,9 @@ class _Ring:
 
 
 class LiveTranscriber:
+    # Jeter une phrase courte répétée (cf. _emit) : parade aux inventions de Whisper.
+    drop_short_repeats = True
+
     def __init__(self, channel_map: dict, on_segment, srt_path: str,
                  language: str | None = 'fr', model_name: str | None = None,
                  aec: bool = False, diarize: bool = False):
@@ -219,6 +227,10 @@ class LiveTranscriber:
         self._segments = []            # [{source_idx,label,start,end,text}]
         self._recent = []              # (start, label, norm) pour le dé-doublonnage d'écho
         self._seg_lock = threading.Lock()
+        self._save_lock = threading.Lock()   # .md au fil de l'eau (cf. _save_live)
+        self._save_timer = None
+        self._saved_at = 0.0
+        self._finalized = False
         self._model = None
         self.model_loaded_from_cache = False
         self._worker = None
@@ -426,7 +438,7 @@ class LiveTranscriber:
         # répétée sur le même canal, ou la MÊME phrase quasi simultanée sur les
         # deux canaux (écho/résidu), est presque toujours une hallucination.
         if not interim:
-            if is_echo_duplicate(text, label, start, self._recent):
+            if self.drop_short_repeats and is_echo_duplicate(text, label, start, self._recent):
                 return
             now = start
             self._recent.append((now, label, _norm_phrase(text)))
@@ -440,6 +452,7 @@ class LiveTranscriber:
         if not interim:
             with self._seg_lock:
                 self._segments.append(rec)
+            self._save_live()
         if self.on_segment:
             try:
                 self.on_segment(rec)
@@ -523,6 +536,31 @@ class LiveTranscriber:
                 if is_interim:
                     self._interim_pending.discard(idx)
 
+    # -- .md au fil de l'eau -------------------------------------------------
+
+    def _save_live(self):
+        """Tient le .md à jour PENDANT l'enregistrement (≤ 1 écriture / _LIVE_SAVE_S) :
+        lisible par un éditeur ou une IA sans attendre la fin, et rien n'est perdu
+        si le programme tombe. Le .srt, lui, n'est écrit qu'à l'arrêt."""
+        with self._save_lock:
+            if self._finalized or self._save_timer is not None:
+                return
+            wait = self._saved_at + _LIVE_SAVE_S - time.monotonic()
+            self._save_timer = threading.Timer(max(0.0, wait), self._write_live)
+            self._save_timer.daemon = True
+            self._save_timer.start()
+
+    def _write_live(self):
+        with self._save_lock:
+            self._save_timer = None
+            if self._finalized:
+                return
+            self._saved_at = time.monotonic()
+            try:
+                write_md(self.md_path, self.segments_snapshot())
+            except OSError:          # fichier verrouillé (synchro) → prochaine fois
+                pass
+
     # -- arrêt + écriture .srt ---------------------------------------------
 
     def finalize(self):
@@ -545,8 +583,11 @@ class LiveTranscriber:
 
     def _write_outputs(self):
         """Écrit le .srt (avec timings) ET le .md (sans timings) — les deux par défaut."""
-        with self._seg_lock:
-            segs = list(self._segments)
+        with self._save_lock:                # plus aucune écriture live après celle-ci
+            self._finalized = True
+            if self._save_timer is not None:
+                self._save_timer.cancel()
+        segs = self.segments_snapshot()
         if not segs:
             return
         try:

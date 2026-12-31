@@ -269,8 +269,33 @@ dossier, TUI-only.**
 
 ### Transcription live par canal
 
-Option « Transcription live ? Oui » dans *Record audio* → transcrit chaque canal
-en direct, affichage défilant (`Moi` / `Système`) + `.srt` aligné sur le FLAC.
+**Active par défaut** dans *Record audio* (Entrée = langue du `.env` ;
+`LIVE_TRANSCRIBE=0` remet « Sans transcription » en tête) → transcrit chaque canal en
+direct, affichage défilant (`Moi` / `Système`), `.md` **tenu à jour pendant
+l'enregistrement** (≤ 1 écriture / 3 s, `_save_live`) et `.srt` à l'arrêt. Une panne de la
+transcription ne bloque JAMAIS l'enregistrement. Moteur, écho et intervenants : « Réglages… ».
+
+- **Moteur par défaut : tinyasr** (2026-12-31, `LIVE_TRANSCRIBE_ENGINE=tinyasr|whisper`) —
+  `live_tinyasr.py` (`TinyLiveTranscriber`, hérite de `LiveTranscriber`), liaison `ctypes`
+  vers `vendor/tinyasr/libtinyasr.so`. Installé par `actions/audio_utils/tinyasr/build.sh`
+  (commit et empreintes des modèles ÉPINGLÉS ; Rust temporaire si absent), appelé par
+  `install.sh` ; absent → la TUI propose de l'installer, sinon Whisper.
+  - **CPU seul**, flux continu : aperçus pendant la parole, phrase figée ≈ 2 s après.
+    Mesuré sur un N100 : ≈ 0,6 cœur en parole continue.
+  - **Une session par canal, une langue par session** (fr de en es it pt nl). `auto` :
+    tinylid écoute chaque canal toutes les 4 s parmi `LIVE_TRANSCRIBE_LANGS` et reprend dans
+    la nouvelle langue depuis le dernier mot figé ; quelques mots se perdent à la bascule.
+  - **Pas de gate d'énergie** (Silero est dans tinyasr) ni de filtre anti-répétition
+    (`drop_short_repeats = False` : il n'invente pas dans les silences). Le garde anti-écho
+    reste, sur un historique de 60 s lu par le worker (→ `_ring_lock`).
+  - **Pause** : la session est finie puis recréée ; `base` recale les heures.
+  - **Justesse** (mots faux, vérité publiée ; 2026-12) : radio FR 4,6 % (Whisper large-v3
+    4,1 %) ; phrases lues FR 7,7 % (4,8 %), EN 9,1 % (3,9 %) ; live ≈ différé. ⚠ **Micro
+    LOINTAIN (salle, cours)** : écart de 36–41 % avec Whisper large-v3, un quart des mots
+    absents, et remonter le volume n'y change rien → retranscrire en différé.
+  - Tests : `python3 test/test_live_tinyasr.py` (faux moteur, ni modèle ni micro).
+
+Ce qui suit décrit la base commune et le moteur **Whisper**.
 
 - **Moteur** : `actions/audio_utils/live_transcribe.py` — `class LiveTranscriber`.
   Reçoit le PCM via `Recorder(on_pcm=…)` (tee : `capture.exe`/pulse → Python →

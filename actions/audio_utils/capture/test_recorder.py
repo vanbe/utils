@@ -132,11 +132,13 @@ def main():
             mark = '…' if s.get('interim') else '»'   # … = aperçu en cours
             print(f"\n  {mark} {s['label']}: {s['text']}")
 
-        transcriber = live_transcribe.LiveTranscriber(
+        import live_tinyasr
+        tiny = args.model is None and live_tinyasr.engine() == 'tinyasr' and live_tinyasr.available()
+        transcriber = (live_tinyasr.TinyLiveTranscriber if tiny else live_transcribe.LiveTranscriber)(
             rec.channel_map(), _seg, os.path.splitext(out_path)[0] + '.srt',
             language=args.lang, model_name=args.model)
         rec.on_pcm = transcriber.feed_bytes
-        print(f'  chargement du modèle Whisper ({transcriber.model_name})…')
+        print(f'  chargement du modèle ({transcriber.model_name})…')
         transcriber.start()
         print('  modèle prêt — parlez / jouez un son.\n')
 

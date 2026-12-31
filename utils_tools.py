@@ -44,7 +44,7 @@ _DEV_UTILS   = os.path.join(_ACTIONS, 'dev_utils')
 sys.path.insert(0, _AUDIO_UTILS)
 import recorder  # noqa: E402
 import nextcloud_upload  # noqa: E402
-from whisper_common import recommended_model  # noqa: E402  (modèle conseillé machine)
+from whisper_common import recommended_model, _env_or_dotenv  # noqa: E402  (modèle conseillé machine)
 
 # ---------------------------------------------------------------------------
 # ANSI
@@ -1271,7 +1271,7 @@ def _after_recording(out_path: str, live_language: str | None = None,
     if mode == 'auto' and _upload_recording(out_path, *targets[0]):
         targets = []
 
-    transcribe = (('Retranscrire localement', 'modèle qualité · remplace le transcript live')
+    transcribe = (('Retranscrire avec Whisper', f"{recommended_model('transcribe')} · remplace le transcript live")
                   if has_live else
                   ('Transcrire localement', 'Whisper par canal (Moi / Système) → .srt + .md'))
     can_transcribe, done = True, False
@@ -1280,7 +1280,8 @@ def _after_recording(out_path: str, live_language: str | None = None,
         if can_transcribe:
             choices.append((transcribe, 'transcribe'))
         # Après une première action, « Continuer » passe en tête : Entrée suffit.
-        choices.insert(0 if done else len(choices),
+        # Un transcript live existe déjà : le remplacer ne doit pas être le choix d'Entrée.
+        choices.insert(0 if done else len(choices) - (1 if has_live and can_transcribe else 0),
                        (('Continuer', '') if done else
                         ('Ne rien faire', 'le fichier reste uniquement en local'), None))
         idx = select_menu([item for item, _ in choices], title="Que faire de l'enregistrement ?",
@@ -1293,6 +1294,70 @@ def _after_recording(out_path: str, live_language: str | None = None,
                 can_transcribe, done = False, True
         elif _upload_recording(out_path, *action):
             targets, done = [], True
+
+
+def _live_engine() -> str | None:
+    """Moteur du live : tinyasr (CPU, rapide), ou Whisper si .env le demande ou s'il
+    manque. Propose d'installer tinyasr à la première utilisation. None = annulé."""
+    try:
+        import live_tinyasr
+    except Exception:
+        return 'whisper'
+    if live_tinyasr.engine() != 'tinyasr':
+        return 'whisper'
+    if live_tinyasr.available():
+        return 'tinyasr'
+    print(warn("  Le moteur de transcription live (tinyasr) n'est pas installé."))
+    idx = select_menu([
+        ('Installer maintenant', '~2 min, une seule fois · ~120 Mo'),
+        ('Utiliser Whisper', 'plus lourd, pour cette fois'),
+        ('Annuler', ''),
+    ], title='tinyasr manquant')
+    if idx == 0:
+        print()
+        if live_tinyasr.build():
+            return 'tinyasr'
+        print(warn('  Installation échouée → Whisper.'))
+        return 'whisper'
+    return 'whisper' if idx == 1 else None
+
+
+def _ask_live():
+    """(langue | None = sans transcription, moteur, réglages avancés demandés), ou None si
+    annulé. LIVE_TRANSCRIBE=0 dans .env met « Sans transcription » en tête."""
+    langs = [(('FR — Français', 'texte en direct (Moi / Système)'), 'fr'),
+             (('EN — English', ''), 'en'),
+             (('NL — Nederlands', ''), 'nl'),
+             (('Auto', 'détecte la langue et suit les changements (LIVE_TRANSCRIBE_LANGS)'), 'auto')]
+    default = _env_or_dotenv('LIVE_TRANSCRIBE_LANGUAGE').lower()
+    langs.sort(key=lambda c: c[1] != default)            # tri stable : la langue du .env d'abord
+    none = (('Sans transcription', 'enregistrement seul'), None)
+    on = _env_or_dotenv('LIVE_TRANSCRIBE').lower() not in ('0', 'false', 'no', 'off')
+    advanced = False
+    while True:
+        choices = langs + [none] if on else [none] + langs
+        items = [c for c, _ in choices]
+        if not advanced:
+            items.append(('Réglages…', 'moteur, écho des haut-parleurs, intervenants'))
+        idx = select_menu(items, title='Transcription live')
+        if idx is None:
+            return None
+        if idx == len(choices):
+            advanced = True
+            continue
+        language = choices[idx][1]
+        if language is None:
+            return None, '', False
+        engine = _live_engine()
+        if advanced and engine == 'tinyasr':
+            m_idx = select_menu([
+                ('tinyasr', '(recommandé) · processeur seul, texte en continu'),
+                ('Whisper', 'modèle au choix · GPU conseillé'),
+            ], title='Moteur')
+            if m_idx is None:
+                return None
+            engine = ('tinyasr', 'whisper')[m_idx]
+        return None if engine is None else (language, engine, advanced)
 
 
 def act_record_audio(dirpath: str):
@@ -1339,24 +1404,15 @@ def act_record_audio(dirpath: str):
         return
     recorder.save_last_sources(chosen)          # présélection du prochain lancement
 
-    # Transcription live (optionnelle)
-    t_idx = select_menu([
-        ('Non', 'enregistrement seul (défaut)'),
-        ('Oui', 'transcription live par canal (Moi / Système)'),
-    ], title='Transcription live ?')
-    if t_idx is None:
+    # Transcription live : ACTIVE par défaut (un simple Entrée). Les réglages rares
+    # (moteur, écho, intervenants) sont derrière « Réglages… ».
+    choice = _ask_live()
+    if choice is None:
         return
-    want_trans = (t_idx == 1)
-    language, model = 'fr', None
-    if want_trans:
-        l_idx = select_menu([
-            ('FR — Français', 'default'),
-            ('EN — English', ''),
-            ('Auto', 'détection automatique'),
-        ], title='Langue')
-        if l_idx is None:
-            return
-        language = ['fr', 'en', 'auto'][l_idx]
+    language, engine, advanced = choice
+    want_trans = language is not None
+    model = None
+    if want_trans and advanced and engine == 'whisper':
         rec = recommended_model('live')      # live → modèle temps réel
         m_idx = select_menu([
             (f'Recommandé — {rec}', '(recommandé) · live temps réel (.env)'),
@@ -1374,7 +1430,7 @@ def act_record_audio(dirpath: str):
     # (entrée) et une sortie système — c'est le cas « écoute sur HP » où la
     # sortie est recaptée par le micro.
     want_aec = False
-    if want_trans and any(s.get('kind') == 'output' for s in chosen) \
+    if want_trans and advanced and any(s.get('kind') == 'output' for s in chosen) \
             and any(s.get('kind') == 'input' for s in chosen):
         a_idx = select_menu([
             ('Non', 'défaut (idéal : casque → pas d\'écho)'),
@@ -1389,7 +1445,7 @@ def act_record_audio(dirpath: str):
     # Proposée dès qu'il y a une sortie capturée + transcription. Le micro
     # (« Moi ») n'est pas diarisé (un seul locuteur). Tourne sur CPU.
     want_diar = False
-    if want_trans and any(s.get('kind') == 'output' for s in chosen):
+    if want_trans and advanced and any(s.get('kind') == 'output' for s in chosen):
         d_idx = select_menu([
             ('Non', 'le canal Système garde un seul libellé'),
             ('Oui — séparer les intervenants (P1/P2/P3)',
@@ -1406,10 +1462,15 @@ def act_record_audio(dirpath: str):
     if want_trans:
         try:
             import live_transcribe
+            if engine == 'tinyasr':
+                import live_tinyasr
+                transcriber_class = live_tinyasr.TinyLiveTranscriber
+            else:
+                transcriber_class = live_transcribe.LiveTranscriber
         except Exception as e:
-            print(err(f'  ✗ Module transcription indisponible : {e}'))
-            pause()
-            return
+            # La transcription est un plus : elle n'empêche jamais d'enregistrer.
+            print(warn(f'  Transcription live indisponible ({e}) — enregistrement seul.'))
+            want_trans = want_aec = want_diar = False
 
     # `transcriber`/`rec` définis avant la boucle pour que le `finally` puisse
     # lâcher TOUTES les références au modèle et libérer la VRAM quelle que soit la
@@ -1429,7 +1490,7 @@ def act_record_audio(dirpath: str):
         transcriber = None
         rec = None
         if live_transcribe.unload_models():
-            print(dim('  Modèle Whisper déchargé · VRAM libérée.'))
+            print(dim('  Modèle de transcription déchargé.'))
 
     try:
       while True:
@@ -1450,7 +1511,9 @@ def act_record_audio(dirpath: str):
             ('File',     os.path.basename(out_path)),
         ]
         if want_trans:
-            details.append(('Transcription', f'live · {language} · {model or "défaut (.env)"}'))
+            details.append(('Transcription', f'live · {language} · ' + ('tinyasr' if engine == 'tinyasr'
+                                                          else f'Whisper {model or "défaut (.env)"}')))
+            details.append(('Texte en direct', os.path.splitext(os.path.basename(out_path))[0] + '.md'))
         if want_aec:
             details.append(('Annulation écho', 'oui (sortie système retirée du micro)'))
         if want_diar:
@@ -1474,31 +1537,31 @@ def act_record_audio(dirpath: str):
 
             def _on_seg(seg, _st=t_state, _lk=t_lock):
                 with _lk:
-                    if seg.get('interim'):
+                    if seg.get('interim') and not seg['text']:      # aperçu effacé
+                        _st['partial'].pop(seg['source_idx'], None)
+                    elif seg.get('interim'):
                         _st['partial'][seg['source_idx']] = seg
                     else:
                         _st['final'].append(seg)
                         _st['partial'].pop(seg['source_idx'], None)
 
             srt_path = os.path.splitext(out_path)[0] + '.srt'
+            print(dim(f'  Préparation de la transcription ({engine})…'))
             try:
-                transcriber = live_transcribe.LiveTranscriber(
+                transcriber = transcriber_class(
                     rec.channel_map(), _on_seg, srt_path,
                     language=language, model_name=model, aec=want_aec,
                     diarize=want_diar)
-            except Exception as e:
-                print(err(f'  ✗ {e}'))
-                pause()
-                return
-            rec.on_pcm = transcriber.feed_bytes
-            print(dim(f'  Préparation du modèle Whisper ({transcriber.model_name})…'))
-            try:
                 transcriber.start()
+                rec.on_pcm = transcriber.feed_bytes
             except Exception as e:
-                print(err(f'  ✗ Modèle : {e}'))
-                pause()
-                return
-            if transcriber.model_loaded_from_cache:
+                # Jamais bloquant : mieux vaut un enregistrement sans texte que rien.
+                print(warn(f'  Transcription live indisponible : {e}'))
+                transcriber = transcript = None
+                rec.on_pcm = None
+                if not confirm([('Continuer', 'enregistrement seul, sans transcription live')]):
+                    return
+            if transcriber is not None and transcriber.model_loaded_from_cache:
                 print(dim('  (modèle déjà en mémoire — démarrage instantané)'))
 
         try:
@@ -1546,7 +1609,7 @@ def act_record_audio(dirpath: str):
         # instantanée) ; Terminer (ou Esc) rend la main ET libère la VRAM.
         nxt = select_menu([
             ('Nouvelle session', 'réenregistre tout de suite'),
-            ('Terminer',         'retour au navigateur · libère la VRAM (modèle déchargé)'),
+            ('Terminer',         'retour au navigateur · modèle déchargé'),
         ], title='Session terminée')
         if nxt != 0:
             break

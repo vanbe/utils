@@ -153,6 +153,14 @@ report() {
         missing=1
     fi
 
+    if [ -s "$SCRIPT_DIR/vendor/tinyasr/libtinyasr.so" ]; then
+        printf '  ✓ %-14s %s\n' 'tinyasr' 'transcription live (Record audio)'
+    else
+        printf '  ✗ %-14s %s   ← MANQUANT\n' 'tinyasr' \
+            "construire : bash actions/audio_utils/tinyasr/build.sh"
+        missing=1
+    fi
+
     if is_wsl; then
         if [ -f "$SCRIPT_DIR/actions/audio_utils/bin/capture.exe" ]; then
             printf '  ✓ %-14s %s\n' 'capture.exe' 'capture audio Windows (Record audio)'
@@ -184,7 +192,7 @@ fi
 # python3-venv (non versionné) suit le python3 par défaut de la distribution.
 # Épingler python3.12-venv cassait l'install sur Debian 13 (seul 3.13 y existe).
 
-APT_PKGS=(build-essential cmake git ffmpeg python3-venv
+APT_PKGS=(build-essential cmake git curl ffmpeg python3-venv
           pandoc
           texlive-xetex texlive-fonts-recommended texlive-latex-extra
           libreoffice
@@ -337,6 +345,13 @@ import recorder; print('  → épinglé SHA-256', recorder.pin_capture()[:16] + 
         echo "    reconstruire, ou : sudo apt install -y g++-mingw-w64-x86-64"
     fi
 fi
+
+# ── Transcription live (tinyasr) ─────────────────────────────────────────────
+# Sans lui, Record audio propose de l'installer, ou se rabat sur Whisper.
+echo ""
+echo "Installation du moteur de transcription live (tinyasr)…"
+bash "$SCRIPT_DIR/actions/audio_utils/tinyasr/build.sh" \
+    || echo "  ⚠ échec — relancer : bash actions/audio_utils/tinyasr/build.sh"
 
 # ── Commande utils_tools ─────────────────────────────────────────────────────
 echo ""
